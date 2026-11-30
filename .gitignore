@@ -1,0 +1,42 @@
+# Rust & Cargo
+/target/
+**/target/
+**/*.rs.bk
+
+# Node & Frontend
+node_modules/
+**/node_modules/
+apps/desktop/dist/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri build & generated artifacts
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Local SQLite & audio test artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+
+# OS, Editor & Environment
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.env
+.env.*
+!.env.example
+.idea/
+.vscode/*
+!.vscode/extensions.json

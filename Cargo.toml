@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/twilit-core",
+    "crates/twilit-audio",
+    "crates/twilit-library",
+    "crates/twilit-providers",
+    "crates/twilit-cli",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Dev-pradhuman/twilit-music"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+
+[workspace.dependencies]
+twilit-core = { path = "crates/twilit-core", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
