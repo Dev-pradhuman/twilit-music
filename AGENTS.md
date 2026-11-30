@@ -36,6 +36,13 @@ pnpm --dir apps/desktop lint
 - **Platform Boundary:** Linux-first (AUR `PKGBUILD` + Flatpak, avoid AppImage); isolate MPRIS/SMTC, keyring, and paths behind traits for zero-rewrite Windows and post-v1.0 Android support.
 - **Agent Instruction File Policy:** Do NOT create `GEMINI.md`; Antigravity CLI loads `AGENTS.md` natively.
 
+## Git Workflow (Automated)
+
+- Never commit directly to `main` unless explicitly instructed; always work on a feature branch (`feat/...`, `fix/...`, `chore/...`).
+- Always verify `git rev-parse --show-toplevel` ends in `twilit-music` before staging or committing.
+- After completing a milestone or cohesive task AND verifying all lint, build, audit, and test gates pass, automatically stage relevant files and run `git commit` using Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`).
+- Never auto-push to `main`; report the commit hash and branch for user review.
+
 ## Authoritative Workspace References
 
 Read only the specific referenced spec needed for your task (full canonical rules live in these documents):
