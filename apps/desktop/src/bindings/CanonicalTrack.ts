@@ -6,4 +6,4 @@ import type { TrackId } from "./TrackId";
 /**
  * Canonical track metadata model independent of storage or provider source.
  */
-export type CanonicalTrack = { id: TrackId, providerId: ProviderId, externalId: string, title: string, artist: string, album: string, albumArtist: string | null, trackNumber: number | null, discNumber: number | null, durationMs: number, genre: string | null, year: number | null, filePath: string, fileSize: number, bitrateKbps: number | null, sampleRateHz: number | null, format: AudioFormat, addedAtUnix: number, updatedAtUnix: number, };
+export type CanonicalTrack = { id: TrackId, providerId: ProviderId, externalId: string, title: string, artist: string, album: string, albumArtist: string | null, trackNumber: number | null, discNumber: number | null, durationMs: number, genre: string | null, year: number | null, filePath: string, fileSize: number, bitrateKbps: number | null, sampleRateHz: number | null, format: AudioFormat, artworkHash: string | null, isLiked: boolean, addedAtUnix: number, updatedAtUnix: number, };

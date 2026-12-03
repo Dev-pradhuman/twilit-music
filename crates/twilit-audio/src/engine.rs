@@ -281,6 +281,8 @@ pub fn queue_item_from_local_path(path: &Path, idx: usize) -> Result<QueueItem, 
         bitrate_kbps: None,
         sample_rate_hz: Some(info.sample_rate_hz),
         format,
+        artwork_hash: None,
+        is_liked: false,
         added_at_unix: 0,
         updated_at_unix: 0,
     };

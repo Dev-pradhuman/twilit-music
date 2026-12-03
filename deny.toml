@@ -20,11 +20,14 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "MPL-2.0",
+    "CC0-1.0",
 ]
 confidence-threshold = 0.8
 exceptions = [
     # Transitive build/target crate pulled in by Tauri/system-deps; Apache-2.0 + permissive LLVM exception.
     { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+    # Transitive fast-hash crate pulled in by notify v9; OSI-approved permissive Boost Software License 1.0.
+    { allow = ["BSL-1.0"], crate = "xxhash-rust" },
 ]
 
 [licenses.private]

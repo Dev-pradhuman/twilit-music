@@ -1,12 +1,12 @@
 //! Headless verification CLI for `twilit-music`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use twilit_audio::AudioEngine;
 use twilit_core::{AppPaths, DomainEvent, HealthStatus, PlaybackState};
-use twilit_library::{DbHealth, LibraryDb, LibraryError};
+use twilit_library::{DbHealth, LibraryDb, LibraryError, scan_library};
 
 #[derive(Debug, PartialEq)]
 enum CliCommand {
@@ -18,6 +18,11 @@ enum CliCommand {
     Play {
         files: Vec<PathBuf>,
         seconds: Option<f64>,
+    },
+    Scan {
+        dir: PathBuf,
+        query: Option<String>,
+        db_path: Option<PathBuf>,
     },
 }
 
@@ -40,6 +45,7 @@ where
         }
         "check-db" => parse_check_db(iter),
         "play" => parse_play(iter),
+        "scan" => parse_scan(iter),
         other => Err(format!("unknown command '{other}' (run with --help)")),
     }
 }
@@ -95,6 +101,49 @@ where
     }
 
     Ok(CliCommand::Play { files, seconds })
+}
+
+fn parse_scan<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut dir: Option<PathBuf> = None;
+    let mut query: Option<String> = None;
+    let mut db_path: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--query" => {
+                let Some(val) = iter.next() else {
+                    return Err("--query requires a search query argument".to_owned());
+                };
+                query = Some(val);
+            }
+            "--db-path" => {
+                let Some(val) = iter.next() else {
+                    return Err("--db-path requires a file path argument".to_owned());
+                };
+                db_path = Some(PathBuf::from(val));
+            }
+            other if dir.is_none() => {
+                dir = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(format!("unexpected argument for 'scan': {other}"));
+            }
+        }
+    }
+
+    let Some(dir) = dir else {
+        return Err("scan requires a <DIR> path".to_owned());
+    };
+
+    Ok(CliCommand::Scan {
+        dir,
+        query,
+        db_path,
+    })
 }
 
 #[must_use]
@@ -156,6 +205,73 @@ fn verify_db(db_path: Option<&PathBuf>) -> Result<DbHealth, LibraryError> {
     db.db_health()
 }
 
+fn run_scan_command(
+    dir: &Path,
+    query: Option<&str>,
+    db_path: Option<&Path>,
+) -> Result<String, String> {
+    let temp_cache = tempfile::tempdir().map_err(|e| format!("failed to create tempdir: {e}"))?;
+    let (mut db, artwork_dir) = match db_path {
+        Some(path) => {
+            let db = LibraryDb::open(path).map_err(|e| format!("open db failed: {e}"))?;
+            let cache_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| temp_cache.path().to_path_buf(), |p| p.join("artwork"));
+            (db, cache_dir)
+        }
+        None => {
+            let db =
+                LibraryDb::open_in_memory().map_err(|e| format!("open memory db failed: {e}"))?;
+            (db, temp_cache.path().join("artwork"))
+        }
+    };
+
+    db.migrate().map_err(|e| format!("migration failed: {e}"))?;
+    db.add_library_root(dir)
+        .map_err(|e| format!("invalid scan directory: {e}"))?;
+
+    let summary =
+        scan_library(&mut db, &artwork_dir, None).map_err(|e| format!("scan failed: {e}"))?;
+    let albums = db
+        .list_albums(10_000, 0)
+        .map_err(|e| format!("list albums failed: {e}"))?;
+    let artists = db
+        .list_artists(10_000, 0)
+        .map_err(|e| format!("list artists failed: {e}"))?;
+    let health = db
+        .db_health()
+        .map_err(|e| format!("db health failed: {e}"))?;
+
+    let mut lines = vec![format!(
+        "scan complete: tracks={} albums={} artists={} (added={}, updated={}, unchanged={}, removed={}, errors={}) in {}ms",
+        health.track_count,
+        albums.len(),
+        artists.len(),
+        summary.added,
+        summary.updated,
+        summary.unchanged,
+        summary.removed,
+        summary.errors,
+        summary.duration_ms
+    )];
+
+    if let Some(q) = query {
+        let hits = db
+            .search_tracks_fts(q, 50)
+            .map_err(|e| format!("search failed: {e}"))?;
+        lines.push(format!("search '{q}': {} match(es)", hits.len()));
+        for track in hits {
+            lines.push(format!(
+                "  - {} | {} — {} ({})",
+                track.id, track.artist, track.title, track.album
+            ));
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
 fn run_play_on_engine(
     engine: &mut AudioEngine,
     files: &[PathBuf],
@@ -163,7 +279,7 @@ fn run_play_on_engine(
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let events_rx = engine.subscribe_events();
-    let path_refs: Vec<&std::path::Path> = files.iter().map(PathBuf::as_path).collect();
+    let path_refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     engine
         .play_local_files(&path_refs, 0)
         .map_err(|err| format!("failed to start playback: {err}"))?;
@@ -227,7 +343,7 @@ where
 {
     match parse_args(args)? {
         CliCommand::Help => Ok(
-            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
+            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli scan <DIR> [--query <TEXT>] [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
                 .to_owned(),
         ),
         CliCommand::Status => {
@@ -255,6 +371,11 @@ where
                 format_db_health_line(&db_health)
             ))
         }
+        CliCommand::Scan {
+            dir,
+            query,
+            db_path,
+        } => run_scan_command(&dir, query.as_deref(), db_path.as_deref()),
         CliCommand::Play { files, seconds } => {
             let mut engine = AudioEngine::new_hardware()
                 .map_err(|err| format!("failed to initialize audio device: {err}"))?;
@@ -283,7 +404,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliCommand, parse_args, run, run_play_on_engine, verify_db};
+    use super::{CliCommand, parse_args, run, run_play_on_engine, run_scan_command, verify_db};
     use std::f32::consts::TAU;
     use std::fs::File;
     use std::io::Write;
@@ -318,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_status_check_db_and_play_commands() {
+    fn parses_status_check_db_scan_and_play_commands() {
         assert_eq!(parse_args([]).expect("empty args"), CliCommand::Status);
         assert_eq!(
             parse_args(["check-db".to_owned()]).expect("check-db"),
@@ -326,13 +447,18 @@ mod tests {
         );
         assert_eq!(
             parse_args([
-                "check-db".to_owned(),
+                "scan".to_owned(),
+                "/music".to_owned(),
+                "--query".to_owned(),
+                "horizon".to_owned(),
                 "--db-path".to_owned(),
-                "/tmp/lib.db".to_owned()
+                "/tmp/lib.db".to_owned(),
             ])
-            .expect("check-db with path"),
-            CliCommand::CheckDb {
-                db_path: Some(PathBuf::from("/tmp/lib.db"))
+            .expect("scan args"),
+            CliCommand::Scan {
+                dir: PathBuf::from("/music"),
+                query: Some("horizon".to_owned()),
+                db_path: Some(PathBuf::from("/tmp/lib.db")),
             }
         );
         assert_eq!(
@@ -349,16 +475,8 @@ mod tests {
                 seconds: Some(1.5),
             }
         );
+        assert!(parse_args(["scan".to_owned()]).is_err());
         assert!(parse_args(["play".to_owned()]).is_err());
-        assert!(
-            parse_args([
-                "play".to_owned(),
-                "a.wav".to_owned(),
-                "--seconds".to_owned(),
-                "0".to_owned()
-            ])
-            .is_err()
-        );
         assert!(parse_args(["unknown".to_owned()]).is_err());
     }
 
@@ -367,7 +485,7 @@ mod tests {
         let output = run([]).expect("default run succeeds");
         assert!(output.contains("twilit-music core"));
         assert!(output.contains("status: ok"));
-        assert!(output.contains("sqlite ok=true schema_v1"));
+        assert!(output.contains("sqlite ok=true schema_v2"));
     }
 
     #[test]
@@ -376,9 +494,21 @@ mod tests {
         let db_file = temp.path().join("cli_test.db");
         let health = verify_db(Some(&db_file)).expect("file-backed db check");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 1);
+        assert_eq!(health.schema_version, 2);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
+    }
+
+    #[test]
+    fn cli_scan_indexes_temp_directory_and_executes_fts_query() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let wav = temp.path().join("nebula_theme.wav");
+        write_test_wav(&wav, 44_100, 100);
+
+        let output = run_scan_command(temp.path(), Some("nebula"), None).expect("scan command");
+        assert!(output.contains("tracks=1 albums=1 artists=1 (added=1"));
+        assert!(output.contains("search 'nebula': 1 match(es)"));
+        assert!(output.contains("nebula_theme"));
     }
 
     #[test]

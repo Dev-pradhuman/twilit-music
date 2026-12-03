@@ -11,6 +11,7 @@ use ts_rs::TS;
 #[ts(export)]
 pub struct ProviderCapabilities {
     pub supports_search: bool,
+    pub supports_browse: bool,
     pub supports_playlists: bool,
     pub supports_streaming: bool,
     pub requires_network: bool,

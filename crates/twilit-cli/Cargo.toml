@@ -6,12 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 twilit-audio.workspace = true
 twilit-core.workspace = true
 twilit-library.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

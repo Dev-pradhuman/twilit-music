@@ -43,6 +43,8 @@ mod tests {
             bitrate_kbps: Some(920),
             sample_rate_hz: Some(44_100),
             format: AudioFormat::Flac,
+            artwork_hash: None,
+            is_liked: false,
             added_at_unix: 1_700_000_000,
             updated_at_unix: 1_700_000_000,
         }

@@ -9,11 +9,13 @@ repository.workspace = true
 tauri-build.workspace = true
 
 [dependencies]
+crossbeam-channel.workspace = true
 tauri.workspace = true
 tracing.workspace = true
 twilit-audio.workspace = true
 twilit-core.workspace = true
 twilit-library.workspace = true
+twilit-providers.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

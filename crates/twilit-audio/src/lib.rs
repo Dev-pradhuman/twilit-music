@@ -94,6 +94,8 @@ mod tests {
                 bitrate_kbps: None,
                 sample_rate_hz: None,
                 format: AudioFormat::Wav,
+                artwork_hash: None,
+                is_liked: false,
                 added_at_unix: 0,
                 updated_at_unix: 0,
             },

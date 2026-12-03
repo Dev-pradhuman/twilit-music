@@ -1,9 +1,9 @@
-//! Typed storage errors for `twilit-library` and IPC boundary mapping.
+//! Typed storage, metadata, artwork, and scanner errors for `twilit-library`.
 
 use thiserror::Error;
 use twilit_core::{AppError, CoreError};
 
-/// Structured error type returned by SQLite, migration, and cache operations.
+/// Structured error type returned by SQLite, migration, tag extraction, artwork, and watcher operations.
 #[derive(Debug, Error)]
 pub enum LibraryError {
     /// Underlying SQLite driver error.
@@ -19,19 +19,27 @@ pub enum LibraryError {
         message: String,
     },
 
-    /// Requested track or playlist was not found.
+    /// Requested track, album, artist, root, or playlist was not found.
     #[error("not found: {0}")]
     NotFound(String),
 
-    /// Caller supplied an invalid argument (e.g., empty playlist name).
+    /// Caller supplied an invalid argument (e.g., empty playlist name or invalid root path).
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    /// Cover artwork decode, resize, or thumbnail encode failure.
+    #[error("artwork cache error: {0}")]
+    Artwork(String),
+
+    /// Filesystem watcher failure.
+    #[error("library watcher error: {0}")]
+    Watcher(String),
 
     /// Propagated core domain error.
     #[error(transparent)]
     Core(#[from] CoreError),
 
-    /// Filesystem I/O failure during database or cache directory creation.
+    /// Filesystem I/O failure during database, scan, or cache operations.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -45,6 +53,8 @@ impl From<&LibraryError> for AppError {
             LibraryError::Migration { .. } => {
                 AppError::new("MIGRATION_ERROR", err.to_string(), false)
             }
+            LibraryError::Artwork(_) => AppError::new("ARTWORK_ERROR", err.to_string(), true),
+            LibraryError::Watcher(_) => AppError::new("WATCHER_ERROR", err.to_string(), true),
             LibraryError::Sqlite(_) => AppError::new("DATABASE_ERROR", err.to_string(), true),
             LibraryError::Io(_) => AppError::new("IO_ERROR", err.to_string(), true),
         }

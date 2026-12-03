@@ -3,4 +3,4 @@
 /**
  * Capability flags advertised by a `MusicProvider` implementation.
  */
-export type ProviderCapabilities = { supportsSearch: boolean, supportsPlaylists: boolean, supportsStreaming: boolean, requiresNetwork: boolean, supportsOfflineCache: boolean, };
+export type ProviderCapabilities = { supportsSearch: boolean, supportsBrowse: boolean, supportsPlaylists: boolean, supportsStreaming: boolean, requiresNetwork: boolean, supportsOfflineCache: boolean, };
