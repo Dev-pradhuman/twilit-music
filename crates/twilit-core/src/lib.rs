@@ -1,43 +1,52 @@
-//! Core domain types, errors, and provider/OS abstraction boundaries for `twilit-music`.
+//! Core domain types, errors, OS path resolution, logging, and provider traits for `twilit-music`.
 
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+pub mod error;
+pub mod event;
+pub mod id;
+pub mod logging;
+pub mod model;
+pub mod paths;
+pub mod provider;
 
-/// Typed error baseline for core domain operations.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum CoreError {
-    /// Invalid core state or configuration was supplied.
-    #[error("invalid core state: {0}")]
-    InvalidState(String),
-}
-
-/// Minimal health-check DTO returned across headless CLI and Tauri IPC boundaries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HealthStatus {
-    /// Canonical application identifier.
-    pub app: String,
-    /// Workspace core semantic version.
-    pub core_version: String,
-    /// Health indicator (`"ok"` when operational).
-    pub status: String,
-}
-
-impl HealthStatus {
-    /// Builds the baseline healthy status snapshot for the workspace core.
-    #[must_use]
-    pub fn healthy() -> Self {
-        Self {
-            app: "twilit-music".to_owned(),
-            core_version: env!("CARGO_PKG_VERSION").to_owned(),
-            status: "ok".to_owned(),
-        }
-    }
-}
+pub use error::{AppError, CoreError};
+pub use event::DomainEvent;
+pub use id::{AlbumId, ArtistId, PlaylistId, ProviderId, TrackId};
+pub use logging::init_tracing;
+pub use model::{
+    AlbumSummary, ArtistSummary, AudioFormat, CanonicalTrack, HealthStatus, PlaybackSnapshot,
+    PlaybackState, Playlist, QueueItem, RepeatMode,
+};
+pub use paths::AppPaths;
+pub use provider::{MusicProvider, ProviderCapabilities, StreamSource};
 
 #[cfg(test)]
 mod tests {
-    use super::{CoreError, HealthStatus};
+    use super::*;
+    use std::str::FromStr;
+
+    fn sample_track() -> CanonicalTrack {
+        CanonicalTrack {
+            id: TrackId("track-1".to_owned()),
+            provider_id: ProviderId::local(),
+            external_id: "/music/test.flac".to_owned(),
+            title: "Nocturne".to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: "Midnight Tests".to_owned(),
+            album_artist: Some("Test Artist".to_owned()),
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: 185_000,
+            genre: Some("Ambient".to_owned()),
+            year: Some(2026),
+            file_path: "/music/test.flac".to_owned(),
+            file_size: 12_345_678,
+            bitrate_kbps: Some(920),
+            sample_rate_hz: Some(44_100),
+            format: AudioFormat::Flac,
+            added_at_unix: 1_700_000_000,
+            updated_at_unix: 1_700_000_000,
+        }
+    }
 
     #[test]
     fn healthy_status_reports_expected_metadata() {
@@ -48,8 +57,79 @@ mod tests {
     }
 
     #[test]
-    fn core_error_formats_human_readable_message() {
-        let err = CoreError::InvalidState("empty root".to_owned());
-        assert_eq!(err.to_string(), "invalid core state: empty root");
+    fn strong_ids_validate_non_empty_and_trim() {
+        assert!(TrackId::new("   ").is_err());
+        let id = TrackId::new("  abc-123  ").expect("valid id");
+        assert_eq!(id.as_str(), "abc-123");
+        assert_eq!(ProviderId::local().as_str(), "local");
+    }
+
+    #[test]
+    fn core_error_maps_to_serializable_app_error() {
+        let err = CoreError::NotFound("missing track".to_owned());
+        let dto = AppError::from(&err);
+        assert_eq!(dto.code, "NOT_FOUND");
+        assert!(dto.recoverable);
+        assert!(dto.message.contains("missing track"));
+
+        let json = serde_json::to_string(&dto).expect("serialize AppError");
+        assert!(json.contains("\"code\":\"NOT_FOUND\""));
+        assert!(json.contains("\"recoverable\":true"));
+    }
+
+    #[test]
+    fn domain_models_and_events_serialize_cleanly() {
+        let track = sample_track();
+        let snapshot = PlaybackSnapshot {
+            state: PlaybackState::Playing,
+            current_track: Some(track.clone()),
+            position_ms: 42_000,
+            duration_ms: 185_000,
+            volume: 0.85,
+            muted: false,
+            shuffle: false,
+            repeat_mode: RepeatMode::All,
+            queue_len: 3,
+            current_index: Some(0),
+        };
+        let snap_json = serde_json::to_string(&snapshot).expect("serialize PlaybackSnapshot");
+        assert!(snap_json.contains("\"repeatMode\":\"all\""));
+        assert!(snap_json.contains("\"durationMs\":185000"));
+
+        let event = DomainEvent::PlaybackPosition {
+            position_ms: 42_000,
+            duration_ms: 185_000,
+        };
+        let event_json = serde_json::to_string(&event).expect("serialize DomainEvent");
+        assert!(event_json.contains("\"type\":\"playbackPosition\""));
+        assert!(event_json.contains("\"positionMs\":42000"));
+        assert_eq!(
+            AudioFormat::from_str("FLAC").expect("infallible"),
+            AudioFormat::Flac
+        );
+        assert_eq!(track.format.as_str(), "flac");
+    }
+
+    #[test]
+    fn app_paths_resolve_and_create_directories() {
+        let resolved = AppPaths::resolve().expect("AppPaths::resolve should succeed on Linux");
+        assert!(resolved.db_path.ends_with("library.db"));
+        assert!(resolved.artwork_cache_dir.ends_with("artwork"));
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let custom = AppPaths::from_base_dir(temp.path());
+        custom.ensure_dirs().expect("ensure_dirs should succeed");
+        assert!(custom.config_dir.is_dir());
+        assert!(custom.data_dir.is_dir());
+        assert!(custom.cache_dir.is_dir());
+        assert!(custom.log_dir.is_dir());
+        assert!(custom.artwork_cache_dir.is_dir());
+    }
+
+    #[test]
+    fn init_tracing_is_idempotent_and_non_panicking() {
+        let _first = init_tracing(Some("warn"));
+        let second = init_tracing(Some("debug"));
+        assert!(!second);
     }
 }

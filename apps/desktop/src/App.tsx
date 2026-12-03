@@ -1,39 +1,50 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { AppError, AppPaths, DbHealth, HealthStatus } from "./bindings";
 
-// M1 baseline DTO matching twilit_core::HealthStatus; M2 introduces automated IPC typegen.
-interface HealthStatus {
-  app: string;
-  coreVersion: string;
-  status: string;
+interface DiagnosticsPayload {
+  core: HealthStatus;
+  db: DbHealth;
+  paths: AppPaths;
 }
 
-type HealthState =
+type DiagnosticsState =
   | { kind: "loading" }
-  | { kind: "ready"; data: HealthStatus }
+  | { kind: "ready"; data: DiagnosticsPayload }
   | { kind: "error"; message: string };
 
+function formatIpcError(err: unknown): string {
+  if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
+    const appErr = err as AppError;
+    return `[${appErr.code}] ${appErr.message}`;
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
 export function App() {
-  const [health, setHealth] = useState<HealthState>({ kind: "loading" });
+  const [state, setState] = useState<DiagnosticsState>({ kind: "loading" });
 
   useEffect(() => {
     let cancelled = false;
 
-    async function loadHealth() {
+    async function loadDiagnostics() {
       try {
-        const result = await invoke<HealthStatus>("health_check");
+        const [core, db, paths] = await Promise.all([
+          invoke<HealthStatus>("health_check"),
+          invoke<DbHealth>("db_health_check"),
+          invoke<AppPaths>("get_app_paths"),
+        ]);
         if (!cancelled) {
-          setHealth({ kind: "ready", data: result });
+          setState({ kind: "ready", data: { core, db, paths } });
         }
       } catch (err: unknown) {
         if (!cancelled) {
-          const message = err instanceof Error ? err.message : String(err);
-          setHealth({ kind: "error", message });
+          setState({ kind: "error", message: formatIpcError(err) });
         }
       }
     }
 
-    void loadHealth();
+    void loadDiagnostics();
 
     return () => {
       cancelled = true;
@@ -42,32 +53,92 @@ export function App() {
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-zinc-950 p-6 text-zinc-100">
-      <section className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-lg">
+      <section className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-lg">
         <h1 className="text-xl font-semibold tracking-tight text-white">twilit-music</h1>
-        <p className="mt-1 text-sm text-zinc-400">Milestone 1 Desktop Shell</p>
+        <p className="mt-1 text-sm text-zinc-400">Milestone 2 Foundational Diagnostics</p>
 
-        <div className="mt-5 rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-sm">
-          {health.kind === "loading" && (
-            <p className="text-zinc-400">Checking Rust core IPC health...</p>
+        <div className="mt-5 space-y-4 text-sm">
+          {state.kind === "loading" && (
+            <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-zinc-400">
+              Initializing Rust core and SQLite storage diagnostics...
+            </div>
           )}
-          {health.kind === "ready" && (
-            <dl className="space-y-2">
-              <div className="flex justify-between">
-                <dt className="text-zinc-400">App</dt>
-                <dd className="font-mono text-zinc-100">{health.data.app}</dd>
+
+          {state.kind === "ready" && (
+            <>
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
+                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
+                  Core Health
+                </h2>
+                <dl className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">App</dt>
+                    <dd className="font-mono text-zinc-100">{state.data.core.app}</dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">Core Version</dt>
+                    <dd className="font-mono text-zinc-100">{state.data.core.coreVersion}</dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">IPC Status</dt>
+                    <dd className="font-mono text-emerald-400">{state.data.core.status}</dd>
+                  </div>
+                </dl>
               </div>
-              <div className="flex justify-between">
-                <dt className="text-zinc-400">Core Version</dt>
-                <dd className="font-mono text-zinc-100">{health.data.coreVersion}</dd>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
+                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
+                  SQLite Storage
+                </h2>
+                <dl className="space-y-1.5">
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">Migration Status</dt>
+                    <dd className="font-mono text-emerald-400">
+                      {state.data.db.ok ? "ok" : "degraded"} (v{state.data.db.schemaVersion})
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">Journal / Foreign Keys</dt>
+                    <dd className="font-mono text-zinc-100">
+                      {state.data.db.journalMode.toUpperCase()} /{" "}
+                      {state.data.db.foreignKeysEnabled ? "ON" : "OFF"}
+                    </dd>
+                  </div>
+                  <div className="flex justify-between">
+                    <dt className="text-zinc-400">Tracks / Playlists</dt>
+                    <dd className="font-mono text-zinc-100">
+                      {state.data.db.trackCount} / {state.data.db.playlistCount}
+                    </dd>
+                  </div>
+                </dl>
               </div>
-              <div className="flex justify-between">
-                <dt className="text-zinc-400">IPC Status</dt>
-                <dd className="font-mono text-emerald-400">{health.data.status}</dd>
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
+                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
+                  Resolved OS Paths
+                </h2>
+                <dl className="space-y-1.5">
+                  <div>
+                    <dt className="text-xs text-zinc-400">Database</dt>
+                    <dd className="truncate font-mono text-xs text-zinc-200">
+                      {state.data.paths.dbPath}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-zinc-400">Artwork Cache</dt>
+                    <dd className="truncate font-mono text-xs text-zinc-200">
+                      {state.data.paths.artworkCacheDir}
+                    </dd>
+                  </div>
+                </dl>
               </div>
-            </dl>
+            </>
           )}
-          {health.kind === "error" && (
-            <p className="text-rose-400">IPC health check unavailable: {health.message}</p>
+
+          {state.kind === "error" && (
+            <div className="rounded-lg border border-rose-900 bg-zinc-950 p-4 text-rose-400">
+              Diagnostics unavailable: {state.message}
+            </div>
           )}
         </div>
       </section>

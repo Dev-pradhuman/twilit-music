@@ -23,7 +23,16 @@ todo = "deny"
 
 [workspace.dependencies]
 twilit-core = { path = "crates/twilit-core", version = "0.1.0" }
+twilit-library = { path = "crates/twilit-library", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
+directories = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = { version = "12", features = ["no-serde-warnings"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "modern_sqlite"] }
+blake3 = "1.8"
+tempfile = "3"
 tauri = { version = "2", features = [] }
 tauri-build = { version = "2", features = [] }

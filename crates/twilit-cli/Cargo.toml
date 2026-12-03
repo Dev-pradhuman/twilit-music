@@ -7,6 +7,10 @@ repository.workspace = true
 
 [dependencies]
 twilit-core.workspace = true
+twilit-library.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
