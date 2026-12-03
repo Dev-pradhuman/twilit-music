@@ -6,9 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3.workspace = true
 cpal.workspace = true
 crossbeam-channel.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 symphonia.workspace = true

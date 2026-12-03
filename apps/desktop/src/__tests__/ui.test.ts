@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CanonicalTrack, DomainEvent } from "../bindings";
+import type { CanonicalTrack, DomainEvent, ProviderStatus } from "../bindings";
 import {
   formatDurationMs,
   formatTotalDuration,
@@ -7,7 +7,11 @@ import {
   nextRepeatMode,
   normalizeSearchQuery,
 } from "../lib/format";
-import { applyDomainEvent, createInitialUiState } from "../state/reducer";
+import {
+  applyDomainEvent,
+  createInitialUiState,
+  twilitUiReducer,
+} from "../state/reducer";
 
 function sampleTrack(id: string, title: string): CanonicalTrack {
   return {
@@ -94,6 +98,70 @@ describe("DomainEvent reducer", () => {
     state = applyDomainEvent(state, errEv);
     expect(state.toast?.tone).toBe("error");
     expect(state.toast?.text).toBe("[DECODE_FAILED] corrupt header");
+  });
+
+  it("tracks provider statuses and online explore selection cleanly", () => {
+    let state = createInitialUiState();
+    const local: ProviderStatus = {
+      id: "local",
+      kind: "local",
+      displayName: "Local Library",
+      enabled: true,
+      requiresNetwork: false,
+      configured: true,
+      baseUrl: null,
+      username: null,
+      connected: true,
+      lastError: null,
+      capabilities: {
+        supportsSearch: true,
+        supportsBrowse: true,
+        supportsPlaylists: true,
+        supportsStreaming: false,
+        requiresNetwork: false,
+        supportsOfflineCache: true,
+      },
+    };
+    const audiusDisabled: ProviderStatus = {
+      id: "audius",
+      kind: "audius",
+      displayName: "Audius",
+      enabled: false,
+      requiresNetwork: true,
+      configured: true,
+      baseUrl: "https://api.audius.co/v1",
+      username: null,
+      connected: false,
+      lastError: null,
+      capabilities: {
+        supportsSearch: true,
+        supportsBrowse: true,
+        supportsPlaylists: false,
+        supportsStreaming: true,
+        requiresNetwork: true,
+        supportsOfflineCache: true,
+      },
+    };
+
+    state = twilitUiReducer(state, {
+      type: "setProviders",
+      providers: [local, audiusDisabled],
+    });
+    expect(state.onlineProviderId).toBeNull();
+
+    state = twilitUiReducer(state, {
+      type: "upsertProvider",
+      provider: { ...audiusDisabled, enabled: true },
+    });
+    expect(state.onlineProviderId).toBe("audius");
+
+    state = twilitUiReducer(state, {
+      type: "setOnlineTracks",
+      tracks: [sampleTrack("aud-1", "Online Pulse")],
+      query: "pulse",
+    });
+    expect(state.onlineTracks).toHaveLength(1);
+    expect(state.onlineQuery).toBe("pulse");
   });
 });
 

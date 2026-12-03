@@ -6,11 +6,19 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+keyring.workspace = true
+md-5.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 twilit-core.workspace = true
 twilit-library.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 tempfile.workspace = true
 
 [lints]

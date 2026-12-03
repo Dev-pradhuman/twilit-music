@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ts_rs::TS;
 use twilit_core::{
     AlbumId, AlbumSummary, ArtistId, ArtistSummary, AudioFormat, CanonicalTrack, Playlist,
-    PlaylistId, ProviderId, TrackId,
+    PlaylistId, ProviderId, ProviderKind, TrackId,
 };
 
 static PLAYLIST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -75,6 +75,17 @@ pub struct PlayHistoryEntry {
     pub track: CanonicalTrack,
     pub played_at_unix: i64,
     pub played_ms: u64,
+}
+
+/// Persisted non-secret streaming/catalog provider settings row (`provider_configs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConfigRecord {
+    pub provider_id: String,
+    pub kind: ProviderKind,
+    pub enabled: bool,
+    pub base_url: Option<String>,
+    pub username: Option<String>,
+    pub updated_at_unix: i64,
 }
 
 /// Cached fingerprint for fast incremental scan change detection.
@@ -924,6 +935,73 @@ impl LibraryDb {
     ) -> Option<PathBuf> {
         artwork::resolve_artwork_path(artwork_cache_dir, artwork_hash)
     }
+
+    /// Inserts or updates a non-secret provider configuration row in `provider_configs`.
+    pub fn upsert_provider_config(
+        &mut self,
+        record: &ProviderConfigRecord,
+    ) -> Result<ProviderConfigRecord, LibraryError> {
+        let now = unix_now_secs();
+        let enabled_int: i64 = if record.enabled { 1 } else { 0 };
+        self.conn.execute(
+            "INSERT INTO provider_configs (provider_id, kind, enabled, base_url, username, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider_id) DO UPDATE SET
+                kind = excluded.kind,
+                enabled = excluded.enabled,
+                base_url = excluded.base_url,
+                username = excluded.username,
+                updated_at_unix = excluded.updated_at_unix",
+            params![
+                record.provider_id,
+                record.kind.as_str(),
+                enabled_int,
+                record.base_url,
+                record.username,
+                now
+            ],
+        )?;
+        self.get_provider_config(&record.provider_id)?
+            .ok_or_else(|| {
+                LibraryError::NotFound(format!("provider config '{}'", record.provider_id))
+            })
+    }
+
+    /// Fetches a single non-secret provider config row by `provider_id`.
+    pub fn get_provider_config(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<ProviderConfigRecord>, LibraryError> {
+        self.conn
+            .query_row(
+                "SELECT provider_id, kind, enabled, base_url, username, updated_at_unix
+                 FROM provider_configs WHERE provider_id = ?1",
+                params![provider_id],
+                row_to_provider_config,
+            )
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Lists all saved non-secret provider configuration rows.
+    pub fn list_provider_configs(&self) -> Result<Vec<ProviderConfigRecord>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT provider_id, kind, enabled, base_url, username, updated_at_unix
+             FROM provider_configs
+             ORDER BY provider_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_provider_config)?;
+        collect_rows(rows)
+    }
+
+    /// Deletes a provider config row by `provider_id`.
+    pub fn delete_provider_config(&mut self, provider_id: &str) -> Result<bool, LibraryError> {
+        let changed = self.conn.execute(
+            "DELETE FROM provider_configs WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), LibraryError> {
@@ -1233,6 +1311,24 @@ fn row_to_artist_summary(row: &Row<'_>) -> rusqlite::Result<ArtistSummary> {
         name: row.get(1)?,
         album_count: u32::try_from(album_count_i64).unwrap_or(0),
         track_count: u32::try_from(track_count_i64).unwrap_or(0),
+    })
+}
+
+fn row_to_provider_config(row: &Row<'_>) -> rusqlite::Result<ProviderConfigRecord> {
+    let kind_raw: String = row.get(1)?;
+    let kind = match kind_raw.as_str() {
+        "audius" => ProviderKind::Audius,
+        "subsonic" => ProviderKind::Subsonic,
+        _ => ProviderKind::Local,
+    };
+    let enabled_i64: i64 = row.get(2)?;
+    Ok(ProviderConfigRecord {
+        provider_id: row.get(0)?,
+        kind,
+        enabled: enabled_i64 != 0,
+        base_url: row.get(3)?,
+        username: row.get(4)?,
+        updated_at_unix: row.get(5)?,
     })
 }
 

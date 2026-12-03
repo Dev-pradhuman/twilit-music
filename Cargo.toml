@@ -58,6 +58,9 @@ symphonia = { version = "0.6", default-features = false, features = [
     "pcm",
 ] }
 tempfile = "3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking", "json", "query"] }
+keyring = "4"
+md-5 = "0.11"
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-dialog = "2"

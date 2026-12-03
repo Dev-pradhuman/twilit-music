@@ -153,8 +153,30 @@ pub struct Playlist {
 #[ts(export)]
 pub struct QueueItem {
     pub queue_item_id: String,
+    pub provider_id: ProviderId,
+    pub external_id: String,
     pub track: CanonicalTrack,
     pub added_by_user: bool,
+}
+
+impl QueueItem {
+    /// Constructs a canonical `QueueItem` carrying lazy provider identifiers from `track`.
+    #[must_use]
+    pub fn from_track(
+        queue_item_id: impl Into<String>,
+        track: CanonicalTrack,
+        added_by_user: bool,
+    ) -> Self {
+        let provider_id = track.provider_id.clone();
+        let external_id = track.external_id.clone();
+        Self {
+            queue_item_id: queue_item_id.into(),
+            provider_id,
+            external_id,
+            track,
+            added_by_user,
+        }
+    }
 }
 
 /// Authoritative playback lifecycle states.

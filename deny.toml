@@ -28,6 +28,8 @@ exceptions = [
     { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
     # Transitive fast-hash crate pulled in by notify v9; OSI-approved permissive Boost Software License 1.0.
     { allow = ["BSL-1.0"], crate = "xxhash-rust" },
+    # Mozilla CA root certificate data crate pulled in by reqwest rustls verifier; permissive CDLA-Permissive-2.0.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
 ]
 
 [licenses.private]

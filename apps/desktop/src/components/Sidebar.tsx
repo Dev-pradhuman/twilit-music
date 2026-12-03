@@ -2,12 +2,14 @@ import { useState, type SyntheticEvent } from "react";
 import {
   Disc3,
   FolderOpen,
+  Globe,
   Heart,
   ListMusic,
   Loader2,
   Mic2,
   Music,
   Plus,
+  Settings,
   ShieldCheck,
 } from "lucide-react";
 import { useTwilitStore } from "../state/context";
@@ -45,6 +47,10 @@ export function Sidebar() {
       setCreatingPlaylist(false);
     }
   }
+
+  const hasOnlineProviders = state.providers.some(
+    (p) => p.requiresNetwork && p.enabled,
+  );
 
   const navItems: Array<{
     kind: "songs" | "albums" | "artists" | "liked" | "folders";
@@ -86,11 +92,24 @@ export function Sidebar() {
           </span>
         </div>
         <span
-          title="100% offline local library"
+          title={
+            hasOnlineProviders
+              ? "Opt-in streaming providers enabled"
+              : "100% offline local library"
+          }
           className="inline-flex items-center gap-1 rounded-full border border-white/[0.08] bg-[#18181d] px-2 py-0.5 text-[10px] font-medium text-zinc-400"
         >
-          <ShieldCheck className="h-3 w-3 text-emerald-400" />
-          Offline
+          {hasOnlineProviders ? (
+            <>
+              <Globe className="h-3 w-3 text-violet-400" />
+              Opt-in
+            </>
+          ) : (
+            <>
+              <ShieldCheck className="h-3 w-3 text-emerald-400" />
+              Offline
+            </>
+          )}
         </span>
       </div>
 
@@ -130,6 +149,50 @@ export function Sidebar() {
             </button>
           );
         })}
+
+        {hasOnlineProviders && (
+          <button
+            type="button"
+            onClick={() => {
+              actions.setNav({ kind: "explore" });
+            }}
+            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+              isNavActive("explore")
+                ? "bg-white/[0.08] font-medium text-white"
+                : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+            }`}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <Globe
+                className={`h-4 w-4 shrink-0 ${
+                  isNavActive("explore") ? "text-violet-400" : "text-zinc-500"
+                }`}
+              />
+              <span className="truncate">Explore Online</span>
+            </span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            actions.setNav({ kind: "settings" });
+          }}
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+            isNavActive("settings")
+              ? "bg-white/[0.08] font-medium text-white"
+              : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+          }`}
+        >
+          <span className="flex items-center gap-2.5 truncate">
+            <Settings
+              className={`h-4 w-4 shrink-0 ${
+                isNavActive("settings") ? "text-violet-400" : "text-zinc-500"
+              }`}
+            />
+            <span className="truncate">Providers &amp; Settings</span>
+          </span>
+        </button>
       </nav>
 
       <div className="mt-5 flex min-h-0 flex-1 flex-col border-t border-white/[0.06] pt-3">

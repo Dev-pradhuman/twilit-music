@@ -13,14 +13,14 @@ use tauri::{Emitter, Manager, State};
 use twilit_audio::{AudioEngine, AudioError, queue_item_from_local_path};
 use twilit_core::{
     AlbumId, AlbumSummary, AppError, AppPaths, ArtistId, ArtistSummary, CanonicalTrack,
-    DomainEvent, HealthStatus, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId, QueueItem,
-    RepeatMode, TrackId,
+    DomainEvent, HealthStatus, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId, ProviderId,
+    ProviderStatus, QueueItem, RepeatMode, StreamResolver, SubsonicConfigInput, TrackId,
 };
 use twilit_library::{
     DbHealth, LibraryDb, LibraryError, LibraryRoot, LibraryWatcher, ScanSummary, TrackSort,
     resolve_artwork_path, scan_library,
 };
-use twilit_providers::LocalProvider;
+use twilit_providers::{OsKeyringSecretStore, ProviderRegistry, SecretStore};
 
 const DOMAIN_EVENT_CHANNEL: &str = "twilit://domain-event";
 
@@ -28,7 +28,7 @@ const DOMAIN_EVENT_CHANNEL: &str = "twilit://domain-event";
 pub struct AppState {
     paths: AppPaths,
     db: Arc<Mutex<LibraryDb>>,
-    local_provider: LocalProvider,
+    providers: Arc<ProviderRegistry>,
     watcher: Mutex<Option<LibraryWatcher>>,
     audio: Option<Arc<AudioEngine>>,
     lib_event_tx: Sender<DomainEvent>,
@@ -41,6 +41,20 @@ impl AppState {
         paths: AppPaths,
         audio: Option<AudioEngine>,
         enable_watcher: bool,
+    ) -> Result<Self, AppError> {
+        Self::build_with_options(
+            paths,
+            Arc::new(OsKeyringSecretStore),
+            enable_watcher,
+            move |_providers| Ok(audio),
+        )
+    }
+
+    fn build_with_options(
+        paths: AppPaths,
+        secrets: Arc<dyn SecretStore>,
+        enable_watcher: bool,
+        audio_builder: impl FnOnce(Arc<ProviderRegistry>) -> Result<Option<AudioEngine>, AppError>,
     ) -> Result<Self, AppError> {
         paths.ensure_dirs()?;
         let mut db = LibraryDb::open(&paths.db_path)?;
@@ -72,7 +86,12 @@ impl AppState {
         };
 
         let db_arc = Arc::new(Mutex::new(db));
-        let local_provider = LocalProvider::new(Arc::clone(&db_arc));
+        let providers = Arc::new(ProviderRegistry::new(
+            Arc::clone(&db_arc),
+            secrets,
+            paths.artwork_cache_dir.clone(),
+        )?);
+        let audio = audio_builder(Arc::clone(&providers))?;
 
         tracing::info!(
             schema_version,
@@ -85,7 +104,7 @@ impl AppState {
         Ok(Self {
             paths,
             db: db_arc,
-            local_provider,
+            providers,
             watcher: Mutex::new(watcher),
             audio: audio.map(Arc::new),
             lib_event_tx,
@@ -93,19 +112,28 @@ impl AppState {
         })
     }
 
-    /// Initializes desktop state with hardware `cpal` audio and live folder watcher.
+    /// Initializes desktop state with hardware `cpal` audio, `ProviderRegistry`, and live watcher.
     pub fn from_paths(paths: AppPaths) -> Result<Self, AppError> {
-        let audio = match AudioEngine::new_hardware() {
-            Ok(engine) => Some(engine),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "audio hardware unavailable at startup; continuing in degraded mode"
-                );
-                None
-            }
-        };
-        Self::with_options(paths, audio, true)
+        let stream_cache_dir = paths.stream_cache_dir();
+        Self::build_with_options(
+            paths,
+            Arc::new(OsKeyringSecretStore),
+            true,
+            move |providers| {
+                let resolver: Arc<dyn StreamResolver> = providers;
+                let audio = match AudioEngine::with_hardware_resolver(resolver, stream_cache_dir) {
+                    Ok(engine) => Some(engine),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "audio hardware unavailable at startup; continuing in degraded mode"
+                        );
+                        None
+                    }
+                };
+                Ok(audio)
+            },
+        )
     }
 
     fn with_db<T>(
@@ -162,7 +190,8 @@ impl AppState {
         for raw in track_ids {
             parsed_ids.push(TrackId::new(raw.clone())?);
         }
-        self.local_provider
+        self.providers
+            .local()
             .resolve_queue_items(&parsed_ids)
             .map_err(AppError::from)
     }
@@ -613,6 +642,122 @@ fn library_resolve_artwork_path(
     )
 }
 
+/// Lists non-secret status metadata for all local and opt-in streaming providers.
+#[tauri::command]
+fn providers_list(state: State<'_, AppState>) -> Result<Vec<ProviderStatus>, AppError> {
+    state.providers.list_statuses().map_err(AppError::from)
+}
+
+/// Enables or disables the opt-in public Audius streaming provider.
+#[tauri::command]
+fn provider_set_audius_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ProviderStatus, AppError> {
+    state
+        .providers
+        .set_audius_enabled(enabled)
+        .map_err(AppError::from)
+}
+
+/// Saves OpenSubsonic server credentials cleanly (URL/username in SQLite, password in OS keyring).
+#[tauri::command]
+fn provider_configure_subsonic(
+    state: State<'_, AppState>,
+    config: SubsonicConfigInput,
+) -> Result<ProviderStatus, AppError> {
+    state
+        .providers
+        .configure_subsonic(&config)
+        .map_err(AppError::from)
+}
+
+/// Disables OpenSubsonic and deletes stored credentials from the OS keyring.
+#[tauri::command]
+fn provider_disable_subsonic(state: State<'_, AppState>) -> Result<ProviderStatus, AppError> {
+    state.providers.disable_subsonic().map_err(AppError::from)
+}
+
+/// Tests connectivity and authentication for `provider_id` without blocking the UI thread.
+#[tauri::command]
+async fn provider_test_connection(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<ProviderStatus, AppError> {
+    let parsed = ProviderId::new(provider_id)?;
+    let providers = Arc::clone(&state.providers);
+    tauri::async_runtime::spawn_blocking(move || {
+        providers.test_connection(&parsed).map_err(AppError::from)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("provider test task failed: {err}")))?
+}
+
+/// Searches tracks via an enabled online provider, caching remote artwork via BLAKE3.
+#[tauri::command]
+async fn online_search(
+    state: State<'_, AppState>,
+    provider_id: String,
+    query: String,
+    limit: u32,
+) -> Result<Vec<CanonicalTrack>, AppError> {
+    let parsed = ProviderId::new(provider_id)?;
+    let providers = Arc::clone(&state.providers);
+    tauri::async_runtime::spawn_blocking(move || {
+        providers
+            .search_tracks(&parsed, &query, limit as usize)
+            .map_err(AppError::from)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("online search task failed: {err}")))?
+}
+
+/// Browses featured or trending tracks exposed by an enabled online provider.
+#[tauri::command]
+async fn online_browse(
+    state: State<'_, AppState>,
+    provider_id: String,
+    limit: u32,
+) -> Result<Vec<CanonicalTrack>, AppError> {
+    let parsed = ProviderId::new(provider_id)?;
+    let providers = Arc::clone(&state.providers);
+    tauri::async_runtime::spawn_blocking(move || {
+        providers
+            .browse_tracks(&parsed, limit as usize)
+            .map_err(AppError::from)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("online browse task failed: {err}")))?
+}
+
+/// Dispatches playback for canonical online/mixed tracks starting at `start_index`.
+#[tauri::command]
+fn online_play_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<CanonicalTrack>,
+    start_index: usize,
+) -> Result<(), AppError> {
+    let audio = state.require_audio()?;
+    let queue_items = state.providers.queue_items_from_tracks(&tracks)?;
+    audio
+        .play_queue(queue_items, start_index)
+        .map_err(AppError::from)
+}
+
+/// Enqueues canonical online/mixed tracks (`Play Next` or `Add to Queue`) in `AudioEngine`.
+#[tauri::command]
+fn online_enqueue_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<CanonicalTrack>,
+    play_next: bool,
+) -> Result<(), AppError> {
+    let audio = state.require_audio()?;
+    let queue_items = state.providers.queue_items_from_tracks(&tracks)?;
+    audio
+        .enqueue(queue_items, play_next)
+        .map_err(AppError::from)
+}
+
 fn play_local_paths(
     audio: &AudioEngine,
     paths: &[String],
@@ -771,7 +916,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             playlist_delete,
             library_play_track_ids,
             library_enqueue_tracks,
-            library_resolve_artwork_path
+            library_resolve_artwork_path,
+            providers_list,
+            provider_set_audius_enabled,
+            provider_configure_subsonic,
+            provider_disable_subsonic,
+            provider_test_connection,
+            online_search,
+            online_browse,
+            online_play_tracks,
+            online_enqueue_tracks
         ])
         .build(tauri::generate_context!())?;
     app.run(|_, _| {});
@@ -840,7 +994,7 @@ mod tests {
         assert_eq!(state.paths(), &paths);
         let db_health = state.with_db(|db| db.db_health()).expect("query db health");
         assert!(db_health.ok);
-        assert_eq!(db_health.schema_version, 2);
+        assert_eq!(db_health.schema_version, 3);
         assert_eq!(db_health.journal_mode.to_lowercase(), "wal");
         assert!(db_health.foreign_keys_enabled);
         assert!(state.require_audio().is_err());
@@ -917,5 +1071,117 @@ mod tests {
         ));
 
         assert!(play_local_paths(audio, &[], 0).is_err());
+    }
+
+    #[test]
+    fn app_state_plays_online_http_stream_via_provider_registry_resolver() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use twilit_core::{ProviderId, StreamResolver};
+        use twilit_providers::MemorySecretStore;
+
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let wav_path = temp.path().join("remote_song.wav");
+        write_wav(&wav_path, 48_000, 150);
+        let wav_bytes = fs::read(&wav_path).expect("read wav");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock stream server");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("mock addr");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let base = format!("http://{addr}");
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = sock.set_nonblocking(false);
+                let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                if req_line.contains("/tracks/search") {
+                    let body = r#"{"data":[{"id":"remote-1","title":"Remote Echo","duration":1,"user":{"name":"Cloud Synth"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if req_line.contains("/tracks/remote-1/stream") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        wav_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&wav_bytes);
+                }
+            }
+        });
+
+        let paths = AppPaths::from_base_dir(temp.path());
+        let stream_cache = paths.stream_cache_dir();
+        let state = AppState::build_with_options(
+            paths,
+            Arc::new(MemorySecretStore::new()),
+            false,
+            move |providers| {
+                let resolver: Arc<dyn StreamResolver> = providers;
+                let (engine, _tap) = AudioEngine::with_null_resolver(
+                    OutputSpec {
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                    },
+                    NullOutputMode::FastTap,
+                    resolver,
+                    stream_cache,
+                )
+                .expect("null engine");
+                Ok(Some(engine))
+            },
+        )
+        .expect("build state");
+
+        state
+            .providers
+            .configure_audius(true, &base)
+            .expect("enable audius mock");
+        let hits = state
+            .providers
+            .search_tracks(&ProviderId("audius".to_owned()), "remote", 5)
+            .expect("search mock audius");
+        assert_eq!(hits.len(), 1);
+
+        let queue_items = state
+            .providers
+            .queue_items_from_tracks(&hits)
+            .expect("queue items");
+        state
+            .require_audio()
+            .expect("audio")
+            .play_queue(queue_items, 0)
+            .expect("play online stream");
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let snap = state.require_audio().expect("audio").snapshot();
+        assert_eq!(
+            snap.current_track.as_ref().map(|t| t.title.as_str()),
+            Some("Remote Echo")
+        );
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server.join();
     }
 }

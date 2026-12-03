@@ -1,5 +1,11 @@
 import { createContext, useContext, type RefObject } from "react";
-import type { AlbumSummary, ArtistSummary, TrackSort } from "../bindings";
+import type {
+  AlbumSummary,
+  ArtistSummary,
+  CanonicalTrack,
+  SubsonicConfigInput,
+  TrackSort,
+} from "../bindings";
 import type { NavView, TwilitUiState } from "./reducer";
 
 export interface TwilitActions {
@@ -10,6 +16,15 @@ export interface TwilitActions {
   playTracks: (trackIds: string[], startIndex: number) => Promise<void>;
   playShuffled: (trackIds: string[]) => Promise<void>;
   enqueueTracks: (trackIds: string[], playNext: boolean) => Promise<void>;
+  playOnlineTracks: (
+    tracks: CanonicalTrack[],
+    startIndex: number,
+  ) => Promise<void>;
+  playOnlineShuffled: (tracks: CanonicalTrack[]) => Promise<void>;
+  enqueueOnlineTracks: (
+    tracks: CanonicalTrack[],
+    playNext: boolean,
+  ) => Promise<void>;
   togglePlayPause: () => Promise<void>;
   nextTrack: () => Promise<void>;
   previousTrack: () => Promise<void>;
@@ -43,6 +58,13 @@ export interface TwilitActions {
   removeMusicFolder: (path: string) => Promise<void>;
   rescanLibrary: () => Promise<void>;
   runSearch: (query: string) => void;
+  setAudiusEnabled: (enabled: boolean) => Promise<void>;
+  configureSubsonic: (config: SubsonicConfigInput) => Promise<boolean>;
+  disableSubsonic: () => Promise<void>;
+  testProviderConnection: (providerId: string) => Promise<void>;
+  selectOnlineProvider: (providerId: string) => void;
+  browseOnline: (providerId: string) => Promise<void>;
+  searchOnline: (providerId: string, query: string) => Promise<void>;
 }
 
 export interface TwilitContextValue {

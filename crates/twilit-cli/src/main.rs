@@ -3,16 +3,21 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use twilit_audio::AudioEngine;
 use twilit_core::{AppPaths, DomainEvent, HealthStatus, PlaybackState};
 use twilit_library::{DbHealth, LibraryDb, LibraryError, scan_library};
+use twilit_providers::{MemorySecretStore, ProviderRegistry};
 
 #[derive(Debug, PartialEq)]
 enum CliCommand {
     Help,
     Status,
     CheckDb {
+        db_path: Option<PathBuf>,
+    },
+    Providers {
         db_path: Option<PathBuf>,
     },
     Play {
@@ -43,14 +48,18 @@ where
             }
             Ok(CliCommand::Status)
         }
-        "check-db" => parse_check_db(iter),
+        "check-db" => {
+            parse_db_flag_command("check-db", iter).map(|db_path| CliCommand::CheckDb { db_path })
+        }
+        "providers" => parse_db_flag_command("providers", iter)
+            .map(|db_path| CliCommand::Providers { db_path }),
         "play" => parse_play(iter),
         "scan" => parse_scan(iter),
         other => Err(format!("unknown command '{other}' (run with --help)")),
     }
 }
 
-fn parse_check_db<I>(mut iter: I) -> Result<CliCommand, String>
+fn parse_db_flag_command<I>(cmd: &str, mut iter: I) -> Result<Option<PathBuf>, String>
 where
     I: Iterator<Item = String>,
 {
@@ -62,12 +71,12 @@ where
             };
             db_path = Some(PathBuf::from(val));
         } else if arg == "-h" || arg == "--help" {
-            return Ok(CliCommand::Help);
+            return Err("help requested".to_owned());
         } else {
-            return Err(format!("unexpected argument for 'check-db': {arg}"));
+            return Err(format!("unexpected argument for '{cmd}': {arg}"));
         }
     }
-    Ok(CliCommand::CheckDb { db_path })
+    Ok(db_path)
 }
 
 fn parse_play<I>(mut iter: I) -> Result<CliCommand, String>
@@ -203,6 +212,42 @@ fn verify_db(db_path: Option<&PathBuf>) -> Result<DbHealth, LibraryError> {
     };
     let _version = db.migrate()?;
     db.db_health()
+}
+
+fn run_providers_command(db_path: Option<&Path>) -> Result<String, String> {
+    let mut db = match db_path {
+        Some(path) => LibraryDb::open(path).map_err(|e| format!("open db failed: {e}"))?,
+        None => LibraryDb::open_in_memory().map_err(|e| format!("open memory db failed: {e}"))?,
+    };
+    db.migrate().map_err(|e| format!("migration failed: {e}"))?;
+    let cache_dir = tempfile::tempdir()
+        .map_err(|e| format!("tempdir failed: {e}"))?
+        .keep()
+        .join("artwork");
+    let registry = ProviderRegistry::new(
+        Arc::new(Mutex::new(db)),
+        Arc::new(MemorySecretStore::new()),
+        cache_dir,
+    )
+    .map_err(|e| format!("provider registry init failed: {e}"))?;
+    let statuses = registry
+        .list_statuses()
+        .map_err(|e| format!("list providers failed: {e}"))?;
+    let lines: Vec<String> = statuses
+        .into_iter()
+        .map(|s| {
+            format!(
+                "provider={} kind={} enabled={} network={} configured={} url={}",
+                s.id,
+                s.kind.as_str(),
+                s.enabled,
+                s.requires_network,
+                s.configured,
+                s.base_url.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    Ok(lines.join("\n"))
 }
 
 fn run_scan_command(
@@ -343,7 +388,7 @@ where
 {
     match parse_args(args)? {
         CliCommand::Help => Ok(
-            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli scan <DIR> [--query <TEXT>] [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
+            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli providers [--db-path <PATH>]\n  twilit-cli scan <DIR> [--query <TEXT>] [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
                 .to_owned(),
         ),
         CliCommand::Status => {
@@ -371,6 +416,7 @@ where
                 format_db_health_line(&db_health)
             ))
         }
+        CliCommand::Providers { db_path } => run_providers_command(db_path.as_deref()),
         CliCommand::Scan {
             dir,
             query,
@@ -475,6 +521,10 @@ mod tests {
                 seconds: Some(1.5),
             }
         );
+        assert_eq!(
+            parse_args(["providers".to_owned()]).expect("providers"),
+            CliCommand::Providers { db_path: None }
+        );
         assert!(parse_args(["scan".to_owned()]).is_err());
         assert!(parse_args(["play".to_owned()]).is_err());
         assert!(parse_args(["unknown".to_owned()]).is_err());
@@ -485,7 +535,14 @@ mod tests {
         let output = run([]).expect("default run succeeds");
         assert!(output.contains("twilit-music core"));
         assert!(output.contains("status: ok"));
-        assert!(output.contains("sqlite ok=true schema_v2"));
+        assert!(output.contains("sqlite ok=true schema_v3"));
+
+        let providers_out = run(["providers".to_owned()]).expect("providers command succeeds");
+        assert!(providers_out.contains("provider=local kind=local enabled=true network=false"));
+        assert!(providers_out.contains("provider=audius kind=audius enabled=false network=true"));
+        assert!(
+            providers_out.contains("provider=subsonic kind=subsonic enabled=false network=true")
+        );
     }
 
     #[test]
@@ -494,7 +551,7 @@ mod tests {
         let db_file = temp.path().join("cli_test.db");
         let health = verify_db(Some(&db_file)).expect("file-backed db check");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 2);
+        assert_eq!(health.schema_version, 3);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
     }

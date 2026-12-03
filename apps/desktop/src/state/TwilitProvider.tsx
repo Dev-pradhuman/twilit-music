@@ -48,7 +48,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
   const refreshPrimaryLists = useCallback(async () => {
     const current = stateRef.current;
     try {
-      const [tracks, albums, artists, liked, playlists, roots, dbHealth] =
+      const [tracks, albums, artists, liked, playlists, roots, dbHealth, providers] =
         await Promise.all([
           twilitIpc.libraryListTracks(LIBRARY_PAGE_LIMIT, 0, current.sort),
           twilitIpc.libraryListAlbums(LIBRARY_PAGE_LIMIT, 0),
@@ -57,6 +57,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           twilitIpc.playlistList(),
           twilitIpc.libraryListRoots(),
           twilitIpc.dbHealthCheck(),
+          twilitIpc.providersList(),
         ]);
 
       dispatch({ type: "setTracks", tracks });
@@ -65,6 +66,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "setLikedTracks", tracks: liked });
       dispatch({ type: "setPlaylists", playlists });
       dispatch({ type: "setRoots", roots });
+      dispatch({ type: "setProviders", providers });
 
       const snap = await twilitIpc.audioSnapshot();
       const queue = await twilitIpc.audioQueue();
@@ -266,6 +268,45 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
         try {
           await twilitIpc.libraryEnqueueTracks(trackIds, playNext);
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: playNext ? "Added to Play Next" : "Added to Queue",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async playOnlineTracks(tracks, startIndex) {
+        if (tracks.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.onlinePlayTracks(tracks, startIndex);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async playOnlineShuffled(tracks) {
+        if (tracks.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.audioSetShuffle(true);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+          const randomStart = Math.floor(Math.random() * tracks.length);
+          await twilitIpc.onlinePlayTracks(tracks, randomStart);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async enqueueOnlineTracks(tracks, playNext) {
+        if (tracks.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.onlineEnqueueTracks(tracks, playNext);
           dispatch({
             type: "pushToast",
             tone: "info",
@@ -505,6 +546,91 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
       },
       runSearch,
+      async setAudiusEnabled(enabled) {
+        try {
+          const updated = await twilitIpc.providerSetAudiusEnabled(enabled);
+          dispatch({ type: "upsertProvider", provider: updated });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: enabled
+              ? "Audius streaming enabled"
+              : "Audius streaming disabled",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async configureSubsonic(config) {
+        try {
+          const updated = await twilitIpc.providerConfigureSubsonic(config);
+          dispatch({ type: "upsertProvider", provider: updated });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "OpenSubsonic server saved (password stored in OS keyring)",
+          });
+          return true;
+        } catch (err: unknown) {
+          reportError(err);
+          return false;
+        }
+      },
+      async disableSubsonic() {
+        try {
+          const updated = await twilitIpc.providerDisableSubsonic();
+          dispatch({ type: "upsertProvider", provider: updated });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "OpenSubsonic disabled and password removed from OS keyring",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async testProviderConnection(providerId) {
+        try {
+          const updated = await twilitIpc.providerTestConnection(providerId);
+          dispatch({ type: "upsertProvider", provider: updated });
+          dispatch({
+            type: "pushToast",
+            tone: updated.connected ? "info" : "error",
+            text: updated.connected
+              ? `${updated.displayName} connection verified`
+              : `${updated.displayName}: ${updated.lastError ?? "connection failed"}`,
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      selectOnlineProvider(providerId) {
+        dispatch({ type: "setOnlineProviderId", providerId });
+      },
+      async browseOnline(providerId) {
+        dispatch({ type: "setOnlineLoading", loading: true });
+        try {
+          const tracks = await twilitIpc.onlineBrowse(providerId, 50);
+          dispatch({ type: "setOnlineTracks", tracks, query: "" });
+        } catch (err: unknown) {
+          dispatch({ type: "setOnlineLoading", loading: false });
+          reportError(err);
+        }
+      },
+      async searchOnline(providerId, query) {
+        const clean = query.trim();
+        if (clean.length === 0) {
+          return;
+        }
+        dispatch({ type: "setOnlineLoading", loading: true });
+        try {
+          const tracks = await twilitIpc.onlineSearch(providerId, clean, 50);
+          dispatch({ type: "setOnlineTracks", tracks, query: clean });
+        } catch (err: unknown) {
+          dispatch({ type: "setOnlineLoading", loading: false });
+          reportError(err);
+        }
+      },
     }),
     [reportError, runSearch],
   );

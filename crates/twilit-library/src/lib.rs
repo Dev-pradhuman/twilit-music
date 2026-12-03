@@ -11,7 +11,7 @@ pub mod watcher;
 
 pub use artwork::{cache_artwork_thumbnail, resolve_artwork_path};
 pub use cache::{artwork_cache_path, blake3_hex};
-pub use db::{DbHealth, LibraryDb, LibraryRoot, PlayHistoryEntry, TrackSort};
+pub use db::{DbHealth, LibraryDb, LibraryRoot, PlayHistoryEntry, ProviderConfigRecord, TrackSort};
 pub use error::LibraryError;
 pub use metadata::{
     ExtractedMetadata, audio_format_from_path, extract_metadata, is_supported_audio_extension,
@@ -126,9 +126,9 @@ mod tests {
 
         let mut db = LibraryDb::open(&db_file).expect("re-open v1 db");
         assert_eq!(db.schema_version().expect("pre-upgrade version"), 1);
-        let upgraded_version = db.migrate().expect("upgrade v1 -> v2");
-        assert_eq!(upgraded_version, 2);
-        assert_eq!(db.migrate().expect("idempotent v2"), 2);
+        let upgraded_version = db.migrate().expect("upgrade v1 -> v3");
+        assert_eq!(upgraded_version, 3);
+        assert_eq!(db.migrate().expect("idempotent v3"), 3);
 
         let legacy = db
             .get_track(&TrackId("legacy-1".to_owned()))
@@ -137,6 +137,43 @@ mod tests {
         assert_eq!(legacy.title, "Legacy Track");
         assert!(!legacy.is_liked);
         assert!(legacy.artwork_hash.is_none());
+
+        // Also test upgrading directly from v2 -> v3 preserves v2 rows & creates provider_configs.
+        let v2_file = temp.path().join("upgrade_v2.db");
+        {
+            let conn = rusqlite::Connection::open(&v2_file).expect("open v2 sqlite");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .expect("schema_migrations");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("v1 sql");
+            conn.execute_batch(include_str!(
+                "../migrations/0002_library_scanner_and_likes.sql"
+            ))
+            .expect("v2 sql");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_library_scanner_and_likes', 200)",
+                [],
+            )
+            .expect("record v2");
+        }
+        let mut db2 = LibraryDb::open(&v2_file).expect("re-open v2 db");
+        assert_eq!(db2.schema_version().expect("pre-upgrade v2"), 2);
+        assert_eq!(db2.migrate().expect("upgrade v2 -> v3"), 3);
+
+        let saved = db2
+            .upsert_provider_config(&ProviderConfigRecord {
+                provider_id: "subsonic".to_owned(),
+                kind: twilit_core::ProviderKind::Subsonic,
+                enabled: true,
+                base_url: Some("http://127.0.0.1:4533".to_owned()),
+                username: Some("alice".to_owned()),
+                updated_at_unix: 0,
+            })
+            .expect("save provider config");
+        assert_eq!(saved.username.as_deref(), Some("alice"));
+        assert_eq!(db2.list_provider_configs().expect("list configs").len(), 1);
     }
 
     #[test]
@@ -148,12 +185,12 @@ mod tests {
         assert_eq!(db.schema_version().expect("initial version"), 0);
 
         let v = db.migrate().expect("first migrate");
-        assert_eq!(v, 2);
-        assert_eq!(db.migrate().expect("idempotent second migrate"), 2);
+        assert_eq!(v, 3);
+        assert_eq!(db.migrate().expect("idempotent second migrate"), 3);
 
         let health = db.db_health().expect("query db health");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 2);
+        assert_eq!(health.schema_version, 3);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
     }

@@ -8,15 +8,16 @@ use crate::output::{
 };
 use crate::queue::{PlaybackQueue, PreviousAction};
 use crate::resampler::AudioResampler;
+use crate::stream_cache::{DEFAULT_MAX_STREAM_CACHE_BYTES, StreamCache};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use twilit_core::{
-    AppError, AudioFormat, CanonicalTrack, DomainEvent, PlaybackSnapshot, PlaybackState,
-    ProviderId, QueueItem, RepeatMode, StreamSource, TrackId,
+    AppError, AudioFormat, CanonicalTrack, DomainEvent, LocalFileStreamResolver, PlaybackSnapshot,
+    PlaybackState, ProviderId, QueueItem, RepeatMode, StreamResolver, TrackId,
 };
 
 /// 131,072 tagged sample slots (~1 MB; ~1.36s at 48kHz stereo).
@@ -89,23 +90,53 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Initializes the audio engine backed by the system default `cpal` hardware device.
+    /// Initializes the audio engine backed by the system default `cpal` hardware device
+    /// and a standalone local filesystem `StreamResolver`.
     pub fn new_hardware() -> Result<Self, AudioError> {
+        Self::with_hardware_resolver(
+            Arc::new(LocalFileStreamResolver),
+            StreamCache::default_ephemeral().dir().to_path_buf(),
+        )
+    }
+
+    /// Initializes the hardware audio engine with an explicit lazy `StreamResolver` and cache path.
+    pub fn with_hardware_resolver(
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache_dir: PathBuf,
+    ) -> Result<Self, AudioError> {
         let (producer, consumer) = rtrb::RingBuffer::new(RING_BUFFER_SAMPLES);
         let dsp = Arc::new(DspControl::new());
         let output = CpalOutput::open_default(consumer, Arc::clone(&dsp))?;
-        Self::spawn(producer, Box::new(output), dsp)
+        let cache = StreamCache::new(stream_cache_dir, DEFAULT_MAX_STREAM_CACHE_BYTES);
+        Self::spawn(producer, Box::new(output), dsp, resolver, cache)
     }
 
-    /// Initializes the audio engine backed by a deterministic headless `NullOutput` sink.
+    /// Initializes the audio engine backed by a deterministic headless `NullOutput` sink
+    /// using the standalone local filesystem `StreamResolver`.
     pub fn new_null(
         spec: OutputSpec,
         mode: NullOutputMode,
     ) -> Result<(Self, NullAudioTap), AudioError> {
+        Self::with_null_resolver(
+            spec,
+            mode,
+            Arc::new(LocalFileStreamResolver),
+            StreamCache::default_ephemeral().dir().to_path_buf(),
+        )
+    }
+
+    /// Initializes a deterministic `NullOutput` engine with a custom `StreamResolver` and cache dir.
+    pub fn with_null_resolver(
+        spec: OutputSpec,
+        mode: NullOutputMode,
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache_dir: PathBuf,
+    ) -> Result<(Self, NullAudioTap), AudioError> {
         let (producer, consumer) = rtrb::RingBuffer::new(RING_BUFFER_SAMPLES);
         let dsp = Arc::new(DspControl::new());
         let (output, tap) = NullOutput::open(spec, consumer, Arc::clone(&dsp), mode)?;
-        let engine = Self::spawn(producer, Box::new(output), dsp)?;
+        let cache = StreamCache::new(stream_cache_dir, DEFAULT_MAX_STREAM_CACHE_BYTES);
+        let engine = Self::spawn(producer, Box::new(output), dsp, resolver, cache)?;
         Ok((engine, tap))
     }
 
@@ -113,6 +144,8 @@ impl AudioEngine {
         producer: rtrb::Producer<TaggedSample>,
         output: Box<dyn AudioOutput>,
         dsp: Arc<DspControl>,
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache: StreamCache,
     ) -> Result<Self, AudioError> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = crossbeam_channel::bounded(EVENT_CHANNEL_CAPACITY);
@@ -145,6 +178,8 @@ impl AudioEngine {
                     event_tx,
                     snapshot_worker,
                     queue_worker,
+                    resolver,
+                    stream_cache,
                 );
                 runner.run();
             })?;
@@ -343,11 +378,7 @@ pub fn queue_item_from_local_path(path: &Path, idx: usize) -> Result<QueueItem, 
         updated_at_unix: 0,
     };
 
-    Ok(QueueItem {
-        queue_item_id: format!("qi:{idx}"),
-        track,
-        added_by_user: true,
-    })
+    Ok(QueueItem::from_track(format!("qi:{idx}"), track, true))
 }
 
 struct AudioWorker {
@@ -359,6 +390,8 @@ struct AudioWorker {
     event_tx: Sender<DomainEvent>,
     shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
     shared_queue: Arc<Mutex<Vec<QueueItem>>>,
+    resolver: Arc<dyn StreamResolver>,
+    stream_cache: StreamCache,
     queue: PlaybackQueue,
     state: PlaybackState,
     active_epoch: u16,
@@ -371,6 +404,7 @@ struct AudioWorker {
 }
 
 impl AudioWorker {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         producer: rtrb::Producer<TaggedSample>,
         output: Box<dyn AudioOutput>,
@@ -379,6 +413,8 @@ impl AudioWorker {
         event_tx: Sender<DomainEvent>,
         shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
         shared_queue: Arc<Mutex<Vec<QueueItem>>>,
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache: StreamCache,
     ) -> Self {
         let out_spec = output.spec();
         let active_epoch = dsp.active_epoch();
@@ -391,6 +427,8 @@ impl AudioWorker {
             event_tx,
             shared_snapshot,
             shared_queue,
+            resolver,
+            stream_cache,
             queue: PlaybackQueue::new(),
             state: PlaybackState::Stopped,
             active_epoch,
@@ -616,7 +654,13 @@ impl AudioWorker {
             return;
         };
 
-        let mut active = match open_active_decoder(pos, &item, self.out_spec) {
+        let mut active = match open_active_decoder(
+            pos,
+            &item,
+            self.out_spec,
+            self.resolver.as_ref(),
+            &self.stream_cache,
+        ) {
             Ok(dec) => dec,
             Err(err) => {
                 self.emit_error(&err);
@@ -727,7 +771,13 @@ impl AudioWorker {
             return;
         };
 
-        match open_active_decoder(next_pos, &next_item, self.out_spec) {
+        match open_active_decoder(
+            next_pos,
+            &next_item,
+            self.out_spec,
+            self.resolver.as_ref(),
+            &self.stream_cache,
+        ) {
             Ok(mut next_dec) => {
                 if let Err(err) = fill_pending_packet(&mut next_dec) {
                     self.emit_error(&err);
@@ -815,7 +865,13 @@ impl AudioWorker {
                     {
                         Some(prefetched)
                     } else if let Some(next_item) = self.queue.get_at(next_pos).cloned() {
-                        match open_active_decoder(next_pos, &next_item, self.out_spec) {
+                        match open_active_decoder(
+                            next_pos,
+                            &next_item,
+                            self.out_spec,
+                            self.resolver.as_ref(),
+                            &self.stream_cache,
+                        ) {
                             Ok(mut dec) => {
                                 if let Err(err) = fill_pending_packet(&mut dec) {
                                     self.emit_error(&err);
@@ -1024,9 +1080,17 @@ fn open_active_decoder(
     queue_pos: usize,
     item: &QueueItem,
     out_spec: OutputSpec,
+    resolver: &dyn StreamResolver,
+    stream_cache: &StreamCache,
 ) -> Result<ActiveDecoder, AudioError> {
-    let source = StreamSource::LocalFile(Path::new(&item.track.file_path).to_path_buf());
-    let decoder = SymphoniaDecoder::open(&source)?;
+    let source = resolver.resolve_stream(&item.provider_id, &item.external_id)?;
+    let cache_key = StreamCache::key_for_track(item.provider_id.as_str(), &item.external_id);
+    let decoder = SymphoniaDecoder::open_with_options(
+        &source,
+        Some(item.track.format),
+        Some(stream_cache),
+        Some(&cache_key),
+    )?;
     let info = decoder.info();
     let resampler = AudioResampler::new(
         info.sample_rate_hz,

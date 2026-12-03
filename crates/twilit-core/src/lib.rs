@@ -17,7 +17,10 @@ pub use model::{
     PlaybackState, Playlist, QueueItem, RepeatMode,
 };
 pub use paths::AppPaths;
-pub use provider::{MusicProvider, ProviderCapabilities, StreamSource};
+pub use provider::{
+    AudiusConfig, LocalFileStreamResolver, MusicProvider, ProviderCapabilities, ProviderKind,
+    ProviderStatus, StreamResolver, StreamSource, SubsonicConfigInput,
+};
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,8 @@
 //! Pure-Rust audio decoder built on `symphonia` supporting local media files and sample-accurate seeking.
 
 use crate::AudioError;
+use crate::http_source::HttpMediaSource;
+use crate::stream_cache::StreamCache;
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::GenericAudioBufferRef;
@@ -12,7 +14,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Tr
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
-use twilit_core::StreamSource;
+use twilit_core::{AudioFormat, StreamSource};
 
 /// Audio stream properties extracted from the active container track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,15 +53,33 @@ pub struct SymphoniaDecoder {
 impl SymphoniaDecoder {
     /// Opens a `StreamSource` and initializes container demuxer and audio codec decoder.
     pub fn open(source: &StreamSource) -> Result<Self, AudioError> {
-        let path = match source {
-            StreamSource::LocalFile(path) => path,
-            StreamSource::HttpStream { url, .. } => {
-                return Err(AudioError::UnsupportedSource(format!(
-                    "HTTP streams are not enabled in M3: {url}"
-                )));
+        Self::open_with_options(source, None, None, None)
+    }
+
+    /// Opens a `StreamSource` with optional format hint fallback and bounded HTTP disk cache.
+    pub fn open_with_options(
+        source: &StreamSource,
+        format_hint: Option<AudioFormat>,
+        stream_cache: Option<&StreamCache>,
+        cache_key: Option<&str>,
+    ) -> Result<Self, AudioError> {
+        match source {
+            StreamSource::LocalFile(path) => Self::open_path(path),
+            StreamSource::HttpStream { url, headers } => {
+                let http_src = HttpMediaSource::open(url, headers, stream_cache, cache_key)?;
+                let mut hint = Hint::new();
+                if let Some(ext) = http_src.format_hint() {
+                    hint.with_extension(ext);
+                } else if let Some(fmt) = format_hint
+                    && fmt != AudioFormat::Unknown
+                {
+                    hint.with_extension(fmt.as_str());
+                }
+                let mss =
+                    MediaSourceStream::new(Box::new(http_src), MediaSourceStreamOptions::default());
+                Self::init_from_stream(&hint, mss, url)
             }
-        };
-        Self::open_path(path)
+        }
     }
 
     /// Opens a local audio file path using `symphonia`.
@@ -72,15 +92,24 @@ impl SymphoniaDecoder {
             hint.with_extension(ext);
         }
 
+        let label = path.display().to_string();
+        Self::init_from_stream(&hint, mss, &label)
+    }
+
+    fn init_from_stream(
+        hint: &Hint,
+        mss: MediaSourceStream<'static>,
+        source_label: &str,
+    ) -> Result<Self, AudioError> {
         let format = symphonia::default::get_probe()
             .probe(
-                &hint,
+                hint,
                 mss,
                 FormatOptions::default(),
                 MetadataOptions::default(),
             )
             .map_err(|err| {
-                AudioError::Decode(format!("failed to probe '{}': {err}", path.display()))
+                AudioError::Decode(format!("failed to probe '{source_label}': {err}"))
             })?;
 
         let track = format

@@ -11,9 +11,11 @@ import type {
   LibraryRoot,
   PlaybackSnapshot,
   Playlist,
+  ProviderStatus,
   QueueItem,
   RepeatMode,
   ScanSummary,
+  SubsonicConfigInput,
   TrackSort,
 } from "../bindings";
 
@@ -187,6 +189,52 @@ export const twilitIpc = {
   },
   playlistDelete(playlistId: string): Promise<boolean> {
     return invoke<boolean>("playlist_delete", { playlistId });
+  },
+  providersList(): Promise<ProviderStatus[]> {
+    return invoke<ProviderStatus[]>("providers_list");
+  },
+  providerSetAudiusEnabled(enabled: boolean): Promise<ProviderStatus> {
+    return invoke<ProviderStatus>("provider_set_audius_enabled", { enabled });
+  },
+  providerConfigureSubsonic(
+    config: SubsonicConfigInput,
+  ): Promise<ProviderStatus> {
+    return invoke<ProviderStatus>("provider_configure_subsonic", { config });
+  },
+  providerDisableSubsonic(): Promise<ProviderStatus> {
+    return invoke<ProviderStatus>("provider_disable_subsonic");
+  },
+  providerTestConnection(providerId: string): Promise<ProviderStatus> {
+    return invoke<ProviderStatus>("provider_test_connection", { providerId });
+  },
+  onlineSearch(
+    providerId: string,
+    query: string,
+    limit: number,
+  ): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("online_search", {
+      providerId,
+      query,
+      limit,
+    });
+  },
+  onlineBrowse(
+    providerId: string,
+    limit: number,
+  ): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("online_browse", { providerId, limit });
+  },
+  onlinePlayTracks(
+    tracks: CanonicalTrack[],
+    startIndex: number,
+  ): Promise<void> {
+    return invokeVoid("online_play_tracks", { tracks, startIndex });
+  },
+  onlineEnqueueTracks(
+    tracks: CanonicalTrack[],
+    playNext: boolean,
+  ): Promise<void> {
+    return invokeVoid("online_enqueue_tracks", { tracks, playNext });
   },
   subscribeDomainEvents(
     handler: (event: DomainEvent) => void,

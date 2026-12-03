@@ -4,19 +4,23 @@ pub mod decoder;
 pub mod dsp;
 pub mod engine;
 pub mod error;
+pub mod http_source;
 pub mod output;
 pub mod queue;
 pub mod resampler;
+pub mod stream_cache;
 
 pub use decoder::{DecodedPacketInfo, DecodedStreamInfo, SymphoniaDecoder};
 pub use dsp::DspControl;
 pub use engine::{AudioEngine, queue_item_from_local_path};
 pub use error::AudioError;
+pub use http_source::HttpMediaSource;
 pub use output::{
     AudioOutput, CpalOutput, NullAudioTap, NullOutput, NullOutputMode, OutputSpec, TaggedSample,
 };
 pub use queue::{PlaybackQueue, PreviousAction};
 pub use resampler::{AudioResampler, mix_interleaved_channels};
+pub use stream_cache::{DEFAULT_MAX_STREAM_CACHE_BYTES, StreamCache};
 
 #[cfg(test)]
 mod tests {
@@ -74,33 +78,30 @@ mod tests {
 
     fn dummy_queue_item(id: &str, path: &Path, duration_ms: u64) -> QueueItem {
         let path_str = path.to_string_lossy().into_owned();
-        QueueItem {
-            queue_item_id: format!("qi:{id}"),
-            track: CanonicalTrack {
-                id: TrackId(id.to_owned()),
-                provider_id: ProviderId::local(),
-                external_id: path_str.clone(),
-                title: id.to_owned(),
-                artist: "Synth".to_owned(),
-                album: "Fixtures".to_owned(),
-                album_artist: None,
-                track_number: None,
-                disc_number: None,
-                duration_ms,
-                genre: None,
-                year: None,
-                file_path: path_str,
-                file_size: 0,
-                bitrate_kbps: None,
-                sample_rate_hz: None,
-                format: AudioFormat::Wav,
-                artwork_hash: None,
-                is_liked: false,
-                added_at_unix: 0,
-                updated_at_unix: 0,
-            },
-            added_by_user: true,
-        }
+        let track = CanonicalTrack {
+            id: TrackId(id.to_owned()),
+            provider_id: ProviderId::local(),
+            external_id: path_str.clone(),
+            title: id.to_owned(),
+            artist: "Synth".to_owned(),
+            album: "Fixtures".to_owned(),
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms,
+            genre: None,
+            year: None,
+            file_path: path_str,
+            file_size: 0,
+            bitrate_kbps: None,
+            sample_rate_hz: None,
+            format: AudioFormat::Wav,
+            artwork_hash: None,
+            is_liked: false,
+            added_at_unix: 0,
+            updated_at_unix: 0,
+        };
+        QueueItem::from_track(format!("qi:{id}"), track, true)
     }
 
     #[test]
@@ -122,11 +123,136 @@ mod tests {
         }
         assert_eq!(total_frames, 22_050);
 
-        let http_err = SymphoniaDecoder::open(&StreamSource::HttpStream {
-            url: "https://example.invalid/stream.flac".to_owned(),
+        let bad_scheme = SymphoniaDecoder::open(&StreamSource::HttpStream {
+            url: "ftp://example.invalid/stream.flac".to_owned(),
             headers: Vec::new(),
         });
-        assert!(matches!(http_err, Err(AudioError::UnsupportedSource(_))));
+        assert!(matches!(bad_scheme, Err(AudioError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn http_media_source_streams_decodes_and_reuses_lru_cache() {
+        use std::io::{BufRead, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("http_tone.wav");
+        write_synthetic_wav(&wav_path, 48_000, 2, 440.0, 250);
+        let wav_bytes = std::fs::read(&wav_path).expect("read generated wav");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let hit_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let hit_server = std::sync::Arc::clone(&hit_count);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let bytes_server = wav_bytes.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = sock.set_nonblocking(false);
+                let mut reader = BufReader::new(sock.try_clone().expect("clone sock"));
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut headers_buf = String::new();
+                loop {
+                    headers_buf.clear();
+                    let n = reader.read_line(&mut headers_buf).unwrap_or(0);
+                    if n == 0 || headers_buf.trim().is_empty() {
+                        break;
+                    }
+                }
+                if req_line.contains("/non-range.wav") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes_server.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&bytes_server);
+                    continue;
+                }
+                hit_server.fetch_add(1, Ordering::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    bytes_server.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes());
+                let _ = sock.write_all(&bytes_server);
+            }
+        });
+
+        let cache = StreamCache::new(dir.path().join("streams"), 1024 * 1024);
+        let key = StreamCache::key_for_track("audius", "mock-track-1");
+        let stream_url = format!("http://{addr}/stream");
+        let source = StreamSource::HttpStream {
+            url: stream_url,
+            headers: Vec::new(),
+        };
+
+        // First open fetches from mock HTTP server progressively and promotes `.cache` on drop.
+        {
+            let mut dec = SymphoniaDecoder::open_with_options(
+                &source,
+                Some(AudioFormat::Wav),
+                Some(&cache),
+                Some(&key),
+            )
+            .expect("open progressive http stream");
+            let info = dec.info();
+            assert_eq!(info.sample_rate_hz, 48_000);
+            assert_eq!(info.duration_ms, 250);
+            let mut pcm = Vec::new();
+            let mut frames = 0_usize;
+            while let Some(pkt) = dec.decode_next_packet(&mut pcm).expect("decode http pkt") {
+                frames += pkt.frames;
+            }
+            assert_eq!(frames, 12_000);
+        }
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+        assert!(cache.get_cached(&key).is_some());
+
+        // Second open reuses local `.cache` file without hitting mock HTTP server again.
+        {
+            let mut dec_cached = SymphoniaDecoder::open_with_options(
+                &source,
+                Some(AudioFormat::Wav),
+                Some(&cache),
+                Some(&key),
+            )
+            .expect("open cached http stream");
+            let mut pcm = Vec::new();
+            let mut frames = 0_usize;
+            while let Some(pkt) = dec_cached
+                .decode_next_packet(&mut pcm)
+                .expect("decode cached pkt")
+            {
+                frames += pkt.frames;
+            }
+            assert_eq!(frames, 12_000);
+        }
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+        // Non-range HTTP response cleanly reports `is_seekable() == false`.
+        let non_range_url = format!("http://{addr}/non-range.wav");
+        let non_range_src = HttpMediaSource::open(&non_range_url, &[], None, None)
+            .expect("open non-range http source");
+        assert!(!symphonia::core::io::MediaSource::is_seekable(
+            &non_range_src
+        ));
+        drop(non_range_src);
+
+        stop.store(true, Ordering::Release);
+        let _ = server_thread.join();
     }
 
     #[test]

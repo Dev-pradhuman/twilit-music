@@ -71,14 +71,22 @@ impl AppPaths {
         }
     }
 
+    /// Derives the bounded HTTP stream cache directory (`<cache_dir>/streams`).
+    #[must_use]
+    pub fn stream_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("streams")
+    }
+
     /// Creates all required application directories on disk idempotently.
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
+        let streams = self.stream_cache_dir();
         for dir in [
             &self.config_dir,
             &self.data_dir,
             &self.cache_dir,
             &self.log_dir,
             &self.artwork_cache_dir,
+            &streams,
         ] {
             fs::create_dir_all(dir)?;
         }

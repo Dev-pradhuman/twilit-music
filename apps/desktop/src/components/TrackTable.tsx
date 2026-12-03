@@ -57,7 +57,19 @@ export function TrackTable({
   const [menu, setMenu] = useState<ActiveMenuState | null>(null);
 
   const trackIds = useMemo(() => tracks.map((t) => t.id), [tracks]);
+  const hasRemoteTracks = useMemo(
+    () => tracks.some((t) => t.providerId !== "local"),
+    [tracks],
+  );
   const activeTrackId = state.snapshot.currentTrack?.id ?? null;
+
+  function handlePlayAt(index: number) {
+    if (hasRemoteTracks) {
+      void actions.playOnlineTracks(tracks, index);
+    } else {
+      void actions.playTracks(trackIds, index);
+    }
+  }
 
   const virtualizer = useVirtualizer({
     count: tracks.length,
@@ -165,7 +177,7 @@ export function TrackTable({
                   transform: `translateY(${String(vRow.start)}px)`,
                 }}
                 onDoubleClick={() => {
-                  void actions.playTracks(trackIds, vRow.index);
+                  handlePlayAt(vRow.index);
                 }}
                 className={`group absolute top-0 left-0 grid w-full items-center gap-3 rounded-lg px-3 transition-colors ${gridTemplate} ${
                   isPlayingTrack
@@ -177,7 +189,7 @@ export function TrackTable({
                   <button
                     type="button"
                     onClick={() => {
-                      void actions.playTracks(trackIds, vRow.index);
+                      handlePlayAt(vRow.index);
                     }}
                     title={`Play ${track.title}`}
                     className="flex h-7 w-7 items-center justify-center rounded-md text-xs tabular-nums transition-colors group-hover:bg-white/[0.08]"
@@ -216,51 +228,64 @@ export function TrackTable({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    void actions.openTrackArtist(track.id);
-                  }}
-                  className="truncate text-left text-sm text-zinc-400 transition-colors hover:text-zinc-100 hover:underline"
-                >
-                  {track.artist}
-                </button>
-
-                {showAlbumColumn && (
+                {track.providerId === "local" ? (
                   <button
                     type="button"
                     onClick={() => {
-                      void actions.openTrackAlbum(track.id);
+                      void actions.openTrackArtist(track.id);
                     }}
                     className="truncate text-left text-sm text-zinc-400 transition-colors hover:text-zinc-100 hover:underline"
                   >
-                    {track.album}
+                    {track.artist}
                   </button>
+                ) : (
+                  <span className="truncate text-left text-sm text-zinc-400">
+                    {track.artist}
+                  </span>
                 )}
 
+                {showAlbumColumn &&
+                  (track.providerId === "local" ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void actions.openTrackAlbum(track.id);
+                      }}
+                      className="truncate text-left text-sm text-zinc-400 transition-colors hover:text-zinc-100 hover:underline"
+                    >
+                      {track.album}
+                    </button>
+                  ) : (
+                    <span className="truncate text-left text-sm text-zinc-400">
+                      {track.album}
+                    </span>
+                  ))}
+
                 <span className="text-center text-[10px] font-medium tracking-wide text-zinc-500 uppercase">
-                  {track.format}
+                  {track.providerId === "local" ? track.format : track.providerId}
                 </span>
 
                 <div className="flex items-center justify-center">
-                  <button
-                    type="button"
-                    aria-label={track.isLiked ? "Unlike track" : "Like track"}
-                    onClick={() => {
-                      void actions.toggleLiked(track.id, track.isLiked);
-                    }}
-                    className={`rounded-md p-1.5 transition-colors ${
-                      track.isLiked
-                        ? "text-violet-400 hover:text-violet-300"
-                        : "text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-zinc-200"
-                    }`}
-                  >
-                    <Heart
-                      className={`h-3.5 w-3.5 ${
-                        track.isLiked ? "fill-current" : ""
+                  {track.providerId === "local" && (
+                    <button
+                      type="button"
+                      aria-label={track.isLiked ? "Unlike track" : "Like track"}
+                      onClick={() => {
+                        void actions.toggleLiked(track.id, track.isLiked);
+                      }}
+                      className={`rounded-md p-1.5 transition-colors ${
+                        track.isLiked
+                          ? "text-violet-400 hover:text-violet-300"
+                          : "text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-zinc-200"
                       }`}
-                    />
-                  </button>
+                    >
+                      <Heart
+                        className={`h-3.5 w-3.5 ${
+                          track.isLiked ? "fill-current" : ""
+                        }`}
+                      />
+                    </button>
+                  )}
                 </div>
 
                 <span className="text-right text-xs tabular-nums text-zinc-400">
@@ -296,7 +321,11 @@ export function TrackTable({
           <button
             type="button"
             onClick={() => {
-              void actions.enqueueTracks([menu.track.id], true);
+              if (menu.track.providerId === "local") {
+                void actions.enqueueTracks([menu.track.id], true);
+              } else {
+                void actions.enqueueOnlineTracks([menu.track], true);
+              }
               setMenu(null);
             }}
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/[0.08]"
@@ -307,7 +336,11 @@ export function TrackTable({
           <button
             type="button"
             onClick={() => {
-              void actions.enqueueTracks([menu.track.id], false);
+              if (menu.track.providerId === "local") {
+                void actions.enqueueTracks([menu.track.id], false);
+              } else {
+                void actions.enqueueOnlineTracks([menu.track], false);
+              }
               setMenu(null);
             }}
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/[0.08]"
@@ -369,7 +402,7 @@ export function TrackTable({
             </div>
           )}
 
-          {state.playlists.length > 0 && (
+          {menu.track.providerId === "local" && state.playlists.length > 0 && (
             <div className="my-1 border-t border-white/[0.07] pt-1">
               <p className="px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
                 Add to Playlist

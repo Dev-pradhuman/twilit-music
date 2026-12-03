@@ -10,11 +10,13 @@ import {
   ArtistDetailView,
   PlaylistDetailView,
 } from "./components/DetailViews";
+import { ExploreView } from "./components/ExploreView";
 import { FoldersView } from "./components/FoldersView";
 import { NowPlayingBar } from "./components/NowPlayingBar";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SearchHeader } from "./components/SearchHeader";
 import { SearchView } from "./components/SearchView";
+import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { LikedView, SongsView } from "./components/SongsView";
 
@@ -99,6 +101,10 @@ function DesktopShell() {
         return <PlaylistDetailView playlistId={state.nav.playlistId} />;
       case "folders":
         return <FoldersView />;
+      case "explore":
+        return <ExploreView />;
+      case "settings":
+        return <SettingsView />;
       case "search":
         return <SearchView query={state.nav.query} />;
     }

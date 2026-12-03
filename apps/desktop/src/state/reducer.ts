@@ -7,6 +7,7 @@ import type {
   LibraryRoot,
   PlaybackSnapshot,
   Playlist,
+  ProviderStatus,
   QueueItem,
   ScanSummary,
   TrackSort,
@@ -22,6 +23,8 @@ export type NavView =
   | { kind: "liked" }
   | { kind: "playlist"; playlistId: string }
   | { kind: "folders" }
+  | { kind: "explore" }
+  | { kind: "settings" }
   | { kind: "search"; query: string };
 
 export interface ScanProgressState {
@@ -66,6 +69,11 @@ export interface TwilitUiState {
   searchResults: SearchResultsState;
   queueOpen: boolean;
   libraryRevision: number;
+  providers: ProviderStatus[];
+  onlineProviderId: string | null;
+  onlineTracks: CanonicalTrack[];
+  onlineLoading: boolean;
+  onlineQuery: string;
   toast: ToastMessage | null;
   nextToastId: number;
   dbHealth: DbHealth | null;
@@ -117,6 +125,11 @@ export function createInitialUiState(): TwilitUiState {
     },
     queueOpen: false,
     libraryRevision: 0,
+    providers: [],
+    onlineProviderId: null,
+    onlineTracks: [],
+    onlineLoading: false,
+    onlineQuery: "",
     toast: null,
     nextToastId: 1,
     dbHealth: null,
@@ -149,6 +162,11 @@ export type UiAction =
     }
   | { type: "toggleQueue"; open?: boolean }
   | { type: "bumpLibraryRevision" }
+  | { type: "setProviders"; providers: ProviderStatus[] }
+  | { type: "upsertProvider"; provider: ProviderStatus }
+  | { type: "setOnlineProviderId"; providerId: string | null }
+  | { type: "setOnlineLoading"; loading: boolean }
+  | { type: "setOnlineTracks"; tracks: CanonicalTrack[]; query: string }
   | { type: "setAudioAvailable"; available: boolean }
   | { type: "pushToast"; tone: "error" | "info"; text: string }
   | { type: "clearToast" }
@@ -354,6 +372,60 @@ export function twilitUiReducer(
       return {
         ...state,
         libraryRevision: state.libraryRevision + 1,
+      };
+    case "setProviders": {
+      const enabledOnline = action.providers.filter(
+        (p) => p.requiresNetwork && p.enabled,
+      );
+      const keepCurrent =
+        state.onlineProviderId !== null &&
+        enabledOnline.some((p) => p.id === state.onlineProviderId);
+      const nextOnlineId = keepCurrent
+        ? state.onlineProviderId
+        : (enabledOnline[0]?.id ?? null);
+      return {
+        ...state,
+        providers: action.providers,
+        onlineProviderId: nextOnlineId,
+      };
+    }
+    case "upsertProvider": {
+      const exists = state.providers.some((p) => p.id === action.provider.id);
+      const providers = exists
+        ? state.providers.map((p) =>
+            p.id === action.provider.id ? action.provider : p,
+          )
+        : [...state.providers, action.provider];
+      const enabledOnline = providers.filter(
+        (p) => p.requiresNetwork && p.enabled,
+      );
+      const keepCurrent =
+        state.onlineProviderId !== null &&
+        enabledOnline.some((p) => p.id === state.onlineProviderId);
+      const nextOnlineId = keepCurrent
+        ? state.onlineProviderId
+        : (enabledOnline[0]?.id ?? null);
+      return {
+        ...state,
+        providers,
+        onlineProviderId: nextOnlineId,
+      };
+    }
+    case "setOnlineProviderId":
+      return {
+        ...state,
+        onlineProviderId: action.providerId,
+        onlineTracks: [],
+        onlineQuery: "",
+      };
+    case "setOnlineLoading":
+      return { ...state, onlineLoading: action.loading };
+    case "setOnlineTracks":
+      return {
+        ...state,
+        onlineTracks: action.tracks,
+        onlineQuery: action.query,
+        onlineLoading: false,
       };
     case "setAudioAvailable":
       return {

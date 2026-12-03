@@ -66,41 +66,62 @@ export function NowPlayingBar() {
               roundedClass="rounded-lg"
             />
             <div className="min-w-0 flex-1">
-              <button
-                type="button"
-                onClick={() => {
-                  void actions.openTrackAlbum(track.id);
-                }}
-                className="block max-w-full truncate text-left text-sm font-medium text-zinc-100 hover:underline"
-              >
-                {track.title}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  void actions.openTrackArtist(track.id);
-                }}
-                className="block max-w-full truncate text-left text-xs text-zinc-400 hover:text-zinc-200 hover:underline"
-              >
-                {track.artist}
-              </button>
+              <div className="flex items-center gap-2">
+                {track.providerId === "local" ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void actions.openTrackAlbum(track.id);
+                    }}
+                    className="block max-w-full truncate text-left text-sm font-medium text-zinc-100 hover:underline"
+                  >
+                    {track.title}
+                  </button>
+                ) : (
+                  <span className="block max-w-full truncate text-sm font-medium text-zinc-100">
+                    {track.title}
+                  </span>
+                )}
+                {track.providerId !== "local" && (
+                  <span className="shrink-0 rounded border border-violet-400/30 bg-violet-500/15 px-1.5 py-0.5 text-[9px] font-semibold tracking-wider text-violet-300 uppercase">
+                    {track.providerId}
+                  </span>
+                )}
+              </div>
+              {track.providerId === "local" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void actions.openTrackArtist(track.id);
+                  }}
+                  className="block max-w-full truncate text-left text-xs text-zinc-400 hover:text-zinc-200 hover:underline"
+                >
+                  {track.artist}
+                </button>
+              ) : (
+                <span className="block max-w-full truncate text-xs text-zinc-400">
+                  {track.artist}
+                </span>
+              )}
             </div>
-            <button
-              type="button"
-              aria-label={track.isLiked ? "Unlike current track" : "Like current track"}
-              onClick={() => {
-                void actions.toggleLiked(track.id, track.isLiked);
-              }}
-              className={`shrink-0 rounded-md p-1.5 transition-colors ${
-                track.isLiked
-                  ? "text-violet-400 hover:text-violet-300"
-                  : "text-zinc-500 hover:text-zinc-200"
-              }`}
-            >
-              <Heart
-                className={`h-4 w-4 ${track.isLiked ? "fill-current" : ""}`}
-              />
-            </button>
+            {track.providerId === "local" && (
+              <button
+                type="button"
+                aria-label={track.isLiked ? "Unlike current track" : "Like current track"}
+                onClick={() => {
+                  void actions.toggleLiked(track.id, track.isLiked);
+                }}
+                className={`shrink-0 rounded-md p-1.5 transition-colors ${
+                  track.isLiked
+                    ? "text-violet-400 hover:text-violet-300"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <Heart
+                  className={`h-4 w-4 ${track.isLiked ? "fill-current" : ""}`}
+                />
+              </button>
+            )}
           </>
         ) : (
           <div className="flex items-center gap-3 text-xs text-zinc-500">
