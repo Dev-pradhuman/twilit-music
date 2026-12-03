@@ -2,7 +2,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod media_controls;
+
 use crossbeam_channel::{Receiver, Select, Sender};
+use media_controls::OsMediaControls;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -10,12 +13,12 @@ use tauri::{Emitter, Manager, State};
 use twilit_audio::{AudioEngine, AudioError, queue_item_from_local_path};
 use twilit_core::{
     AlbumId, AlbumSummary, AppError, AppPaths, ArtistId, ArtistSummary, CanonicalTrack,
-    DomainEvent, HealthStatus, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId, RepeatMode,
-    TrackId,
+    DomainEvent, HealthStatus, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId, QueueItem,
+    RepeatMode, TrackId,
 };
 use twilit_library::{
     DbHealth, LibraryDb, LibraryError, LibraryRoot, LibraryWatcher, ScanSummary, TrackSort,
-    scan_library,
+    resolve_artwork_path, scan_library,
 };
 use twilit_providers::LocalProvider;
 
@@ -27,7 +30,7 @@ pub struct AppState {
     db: Arc<Mutex<LibraryDb>>,
     local_provider: LocalProvider,
     watcher: Mutex<Option<LibraryWatcher>>,
-    audio: Option<AudioEngine>,
+    audio: Option<Arc<AudioEngine>>,
     lib_event_tx: Sender<DomainEvent>,
     lib_event_rx: Mutex<Option<Receiver<DomainEvent>>>,
 }
@@ -84,7 +87,7 @@ impl AppState {
             db: db_arc,
             local_provider,
             watcher: Mutex::new(watcher),
-            audio,
+            audio: audio.map(Arc::new),
             lib_event_tx,
             lib_event_rx: Mutex::new(Some(lib_event_rx)),
         })
@@ -138,7 +141,7 @@ impl AppState {
     }
 
     fn require_audio(&self) -> Result<&AudioEngine, AppError> {
-        self.audio.as_ref().ok_or_else(|| {
+        self.audio.as_deref().ok_or_else(|| {
             AppError::new(
                 "AUDIO_UNAVAILABLE",
                 "audio output device is not available in this environment",
@@ -147,22 +150,36 @@ impl AppState {
         })
     }
 
-    fn play_track_ids(&self, track_ids: &[String], start_index: usize) -> Result<(), AppError> {
+    fn resolve_track_queue_items(&self, track_ids: &[String]) -> Result<Vec<QueueItem>, AppError> {
         if track_ids.is_empty() {
             return Err(AppError::new(
                 "INVALID_INPUT",
-                "library_play_track_ids requires at least one track ID",
+                "requires at least one track ID",
                 true,
             ));
         }
-        let audio = self.require_audio()?;
         let mut parsed_ids = Vec::with_capacity(track_ids.len());
         for raw in track_ids {
             parsed_ids.push(TrackId::new(raw.clone())?);
         }
-        let queue_items = self.local_provider.resolve_queue_items(&parsed_ids)?;
+        self.local_provider
+            .resolve_queue_items(&parsed_ids)
+            .map_err(AppError::from)
+    }
+
+    fn play_track_ids(&self, track_ids: &[String], start_index: usize) -> Result<(), AppError> {
+        let audio = self.require_audio()?;
+        let queue_items = self.resolve_track_queue_items(track_ids)?;
         audio
             .play_queue(queue_items, start_index)
+            .map_err(AppError::from)
+    }
+
+    fn enqueue_track_ids(&self, track_ids: &[String], play_next: bool) -> Result<(), AppError> {
+        let audio = self.require_audio()?;
+        let queue_items = self.resolve_track_queue_items(track_ids)?;
+        audio
+            .enqueue(queue_items, play_next)
             .map_err(AppError::from)
     }
 }
@@ -288,6 +305,39 @@ fn audio_snapshot(state: State<'_, AppState>) -> Result<PlaybackSnapshot, AppErr
     })
 }
 
+/// Returns the active playback queue in current play order.
+#[tauri::command]
+fn audio_queue(state: State<'_, AppState>) -> Result<Vec<QueueItem>, AppError> {
+    if let Some(audio) = &state.audio {
+        return Ok(audio.queue());
+    }
+    Ok(Vec::new())
+}
+
+/// Jumps directly to a `0`-based index inside the active playback queue.
+#[tauri::command]
+fn audio_jump_to(state: State<'_, AppState>, index: usize) -> Result<(), AppError> {
+    state
+        .require_audio()?
+        .jump_to(index)
+        .map_err(AppError::from)
+}
+
+/// Removes an item at `index` (`0`-based) from the active playback queue.
+#[tauri::command]
+fn audio_remove_queue_item(state: State<'_, AppState>, index: usize) -> Result<(), AppError> {
+    state
+        .require_audio()?
+        .remove_queue_item(index)
+        .map_err(AppError::from)
+}
+
+/// Clears all items from the active playback queue and stops playback.
+#[tauri::command]
+fn audio_clear_queue(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.require_audio()?.clear_queue().map_err(AppError::from)
+}
+
 /// Registers a local music directory root and refreshes the background folder watcher.
 #[tauri::command]
 fn library_add_root(state: State<'_, AppState>, path: String) -> Result<LibraryRoot, AppError> {
@@ -312,12 +362,18 @@ fn library_list_roots(state: State<'_, AppState>) -> Result<Vec<LibraryRoot>, Ap
     state.with_db(|db| db.list_library_roots())
 }
 
-/// Runs an incremental parallel scan over all enabled library roots.
+/// Runs an incremental parallel scan over all enabled library roots without blocking UI reads.
 #[tauri::command]
-fn library_scan_all(state: State<'_, AppState>) -> Result<ScanSummary, AppError> {
+async fn library_scan_all(state: State<'_, AppState>) -> Result<ScanSummary, AppError> {
+    let db_path = state.paths.db_path.clone();
     let cache_dir = state.paths.artwork_cache_dir.clone();
     let tx = state.lib_event_tx.clone();
-    state.with_db(|db| scan_library(db, &cache_dir, Some(&tx)))
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut scan_db = LibraryDb::open(&db_path)?;
+        scan_library(&mut scan_db, &cache_dir, Some(&tx)).map_err(AppError::from)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("background scan task failed: {err}")))?
 }
 
 /// Lists paginated library tracks using an optional sort order.
@@ -381,7 +437,47 @@ fn library_search(
     state.with_db(|db| db.search_tracks_fts(&query, limit as usize))
 }
 
-/// Marks or unmarks a track as liked.
+/// Resolves the canonical album summary containing a given track ID.
+#[tauri::command]
+fn library_get_track_album(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<Option<AlbumSummary>, AppError> {
+    let id = TrackId::new(track_id)?;
+    state.with_db(|db| db.get_track_album(&id))
+}
+
+/// Resolves the canonical artist summary associated with a given track ID.
+#[tauri::command]
+fn library_get_track_artist(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<Option<ArtistSummary>, AppError> {
+    let id = TrackId::new(track_id)?;
+    state.with_db(|db| db.get_track_artist(&id))
+}
+
+/// Searches indexed albums matching an FTS5 query.
+#[tauri::command]
+fn library_search_albums(
+    state: State<'_, AppState>,
+    query: String,
+    limit: u32,
+) -> Result<Vec<AlbumSummary>, AppError> {
+    state.with_db(|db| db.search_albums_fts(&query, limit as usize))
+}
+
+/// Searches indexed artists matching an FTS5 query.
+#[tauri::command]
+fn library_search_artists(
+    state: State<'_, AppState>,
+    query: String,
+    limit: u32,
+) -> Result<Vec<ArtistSummary>, AppError> {
+    state.with_db(|db| db.search_artists_fts(&query, limit as usize))
+}
+
+/// Marks or unmarks a track as liked and synchronizes active audio queue state.
 #[tauri::command]
 fn library_set_liked(
     state: State<'_, AppState>,
@@ -389,7 +485,11 @@ fn library_set_liked(
     liked: bool,
 ) -> Result<(), AppError> {
     let id = TrackId::new(track_id)?;
-    state.with_db(|db| db.set_track_liked(&id, liked))
+    state.with_db(|db| db.set_track_liked(&id, liked))?;
+    if let Some(audio) = &state.audio {
+        let _ = audio.set_track_liked(id, liked);
+    }
+    Ok(())
 }
 
 /// Lists liked tracks ordered from newest liked to oldest.
@@ -491,19 +591,26 @@ fn library_play_track_ids(
     state.play_track_ids(&track_ids, start_index)
 }
 
+/// Resolves library track IDs and inserts them as Play Next or appends them to the active queue.
+#[tauri::command]
+fn library_enqueue_tracks(
+    state: State<'_, AppState>,
+    track_ids: Vec<String>,
+    play_next: bool,
+) -> Result<(), AppError> {
+    state.enqueue_track_ids(&track_ids, play_next)
+}
+
 /// Safely resolves a validated BLAKE3 artwork hash to its cached thumbnail file path.
 #[tauri::command]
 fn library_resolve_artwork_path(
     state: State<'_, AppState>,
     artwork_hash: String,
 ) -> Result<Option<String>, AppError> {
-    let cache_dir = state.paths.artwork_cache_dir.clone();
-    let resolved = state.with_db(|db| {
-        Ok(db
-            .resolve_artwork_path(&cache_dir, &artwork_hash)
-            .map(|p| p.to_string_lossy().into_owned()))
-    })?;
-    Ok(resolved)
+    Ok(
+        resolve_artwork_path(&state.paths.artwork_cache_dir, &artwork_hash)
+            .map(|p| p.to_string_lossy().into_owned()),
+    )
 }
 
 fn play_local_paths(
@@ -527,6 +634,7 @@ fn spawn_event_forwarder(
     handle: tauri::AppHandle,
     audio_rx: Option<Receiver<DomainEvent>>,
     lib_rx: Option<Receiver<DomainEvent>>,
+    mut media_controls: OsMediaControls,
 ) -> std::io::Result<()> {
     if audio_rx.is_none() && lib_rx.is_none() {
         return Ok(());
@@ -557,6 +665,7 @@ fn spawn_event_forwarder(
                 {
                     match oper.recv(rx) {
                         Ok(ev) => {
+                            media_controls.apply_event(&ev);
                             let _ = handle.emit(DOMAIN_EVENT_CHANNEL, &ev);
                         }
                         Err(_) => audio_open = false,
@@ -583,16 +692,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|err| std::io::Error::other(format!("{}: {}", err.code, err.message)))?;
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
             let state = app.state::<AppState>();
-            let audio_rx = state.audio.as_ref().map(AudioEngine::subscribe_events);
+            app.asset_protocol_scope()
+                .allow_directory(&state.paths.artwork_cache_dir, true)?;
+
+            let audio_rx = state.audio.as_deref().map(AudioEngine::subscribe_events);
             let lib_rx = state
                 .lib_event_rx
                 .lock()
                 .ok()
                 .and_then(|mut guard| guard.take());
-            spawn_event_forwarder(app.handle().clone(), audio_rx, lib_rx)?;
+
+            #[cfg(target_os = "windows")]
+            let hwnd = app
+                .get_webview_window("main")
+                .and_then(|win| win.hwnd().ok())
+                .map(|h| h.0);
+            #[cfg(not(target_os = "windows"))]
+            let hwnd = None;
+
+            let mut media_controls = OsMediaControls::new(
+                state.paths.artwork_cache_dir.clone(),
+                state.audio.as_ref().map(Arc::downgrade),
+                hwnd,
+            );
+            if let Some(audio) = &state.audio {
+                media_controls.sync_snapshot(&audio.snapshot());
+            }
+
+            spawn_event_forwarder(app.handle().clone(), audio_rx, lib_rx, media_controls)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -610,6 +741,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             audio_set_repeat,
             audio_set_shuffle,
             audio_snapshot,
+            audio_queue,
+            audio_jump_to,
+            audio_remove_queue_item,
+            audio_clear_queue,
             library_add_root,
             library_remove_root,
             library_list_roots,
@@ -619,7 +754,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             library_list_artists,
             library_get_album_tracks,
             library_get_artist_tracks,
+            library_get_track_album,
+            library_get_track_artist,
             library_search,
+            library_search_albums,
+            library_search_artists,
             library_set_liked,
             library_list_liked,
             playlist_create,
@@ -631,6 +770,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             playlist_rename,
             playlist_delete,
             library_play_track_ids,
+            library_enqueue_tracks,
             library_resolve_artwork_path
         ])
         .build(tauri::generate_context!())?;
@@ -740,14 +880,31 @@ mod tests {
         state
             .play_track_ids(&[tracks[0].id.0.clone()], 0)
             .expect("play resolved track id");
+        state
+            .enqueue_track_ids(&[tracks[0].id.0.clone()], false)
+            .expect("enqueue track id");
 
         std::thread::sleep(std::time::Duration::from_millis(40));
         let audio = state.require_audio().expect("audio available");
+        assert_eq!(audio.queue().len(), 2);
         audio.set_volume(0.75).expect("volume");
         audio.set_mute(true).expect("mute");
         audio.set_repeat(RepeatMode::All).expect("repeat");
         audio.set_shuffle(true).expect("shuffle");
         std::thread::sleep(std::time::Duration::from_millis(30));
+
+        assert!(
+            state
+                .with_db(|db| db.get_track_album(&tracks[0].id))
+                .expect("album lookup")
+                .is_some()
+        );
+        assert!(
+            state
+                .with_db(|db| db.get_track_artist(&tracks[0].id))
+                .expect("artist lookup")
+                .is_some()
+        );
 
         let snap = audio.snapshot();
         assert!((snap.volume - 0.75).abs() < 0.001);

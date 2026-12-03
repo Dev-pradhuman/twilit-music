@@ -1,0 +1,520 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  type ReactNode,
+} from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  formatIpcError,
+  nextRepeatMode,
+  normalizeSearchQuery,
+} from "../lib/format";
+import { twilitIpc } from "../lib/ipc";
+import {
+  TwilitContext,
+  type TwilitActions,
+  type TwilitContextValue,
+} from "./context";
+import { createInitialUiState, twilitUiReducer } from "./reducer";
+
+const LIBRARY_PAGE_LIMIT = 50_000;
+const SEARCH_LIMIT = 200;
+
+export function TwilitProvider({ children }: { children: ReactNode }) {
+  const [state, dispatch] = useReducer(
+    twilitUiReducer,
+    undefined,
+    createInitialUiState,
+  );
+  const stateRef = useRef(state);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchTimerRef = useRef<number | null>(null);
+
+  const reportError = useCallback((err: unknown) => {
+    const formatted = formatIpcError(err);
+    if (formatted.includes("AUDIO_UNAVAILABLE")) {
+      dispatch({ type: "setAudioAvailable", available: false });
+    }
+    dispatch({ type: "pushToast", tone: "error", text: formatted });
+  }, []);
+
+  const refreshPrimaryLists = useCallback(async () => {
+    const current = stateRef.current;
+    try {
+      const [tracks, albums, artists, liked, playlists, roots, dbHealth] =
+        await Promise.all([
+          twilitIpc.libraryListTracks(LIBRARY_PAGE_LIMIT, 0, current.sort),
+          twilitIpc.libraryListAlbums(LIBRARY_PAGE_LIMIT, 0),
+          twilitIpc.libraryListArtists(LIBRARY_PAGE_LIMIT, 0),
+          twilitIpc.libraryListLiked(LIBRARY_PAGE_LIMIT, 0),
+          twilitIpc.playlistList(),
+          twilitIpc.libraryListRoots(),
+          twilitIpc.dbHealthCheck(),
+        ]);
+
+      dispatch({ type: "setTracks", tracks });
+      dispatch({ type: "setAlbums", albums });
+      dispatch({ type: "setArtists", artists });
+      dispatch({ type: "setLikedTracks", tracks: liked });
+      dispatch({ type: "setPlaylists", playlists });
+      dispatch({ type: "setRoots", roots });
+
+      const snap = await twilitIpc.audioSnapshot();
+      const queue = await twilitIpc.audioQueue();
+      dispatch({ type: "bootstrap", snapshot: snap, queue, dbHealth });
+
+      if (current.nav.kind === "playlist") {
+        const pTracks = await twilitIpc.playlistGetTracks(
+          current.nav.playlistId,
+        );
+        dispatch({ type: "setPlaylistTracks", tracks: pTracks });
+      } else if (current.nav.kind === "albumDetail") {
+        const aTracks = await twilitIpc.libraryGetAlbumTracks(
+          current.nav.album.id,
+        );
+        dispatch({ type: "setAlbumTracks", tracks: aTracks });
+      } else if (current.nav.kind === "artistDetail") {
+        const arTracks = await twilitIpc.libraryGetArtistTracks(
+          current.nav.artist.id,
+        );
+        dispatch({ type: "setArtistTracks", tracks: arTracks });
+      }
+    } catch (err: unknown) {
+      reportError(err);
+    }
+  }, [reportError]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    async function init() {
+      try {
+        unlisten = await twilitIpc.subscribeDomainEvents((ev) => {
+          if (active) {
+            dispatch({ type: "domainEvent", event: ev });
+          }
+        });
+        await refreshPrimaryLists();
+      } catch (err: unknown) {
+        if (active) {
+          reportError(err);
+        }
+      }
+    }
+
+    void init();
+
+    return () => {
+      active = false;
+      if (unlisten !== null) {
+        unlisten();
+      }
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+    };
+  }, [refreshPrimaryLists, reportError]);
+
+  useEffect(() => {
+    if (!state.initialized) {
+      return;
+    }
+    void refreshPrimaryLists();
+  }, [state.libraryRevision, state.sort, refreshPrimaryLists, state.initialized]);
+
+  useEffect(() => {
+    const nav = state.nav;
+    let cancelled = false;
+
+    async function loadDetail() {
+      try {
+        if (nav.kind === "albumDetail") {
+          const tracks = await twilitIpc.libraryGetAlbumTracks(nav.album.id);
+          if (!cancelled) {
+            dispatch({ type: "setAlbumTracks", tracks });
+          }
+        } else if (nav.kind === "artistDetail") {
+          const tracks = await twilitIpc.libraryGetArtistTracks(nav.artist.id);
+          if (!cancelled) {
+            dispatch({ type: "setArtistTracks", tracks });
+          }
+        } else if (nav.kind === "playlist") {
+          const tracks = await twilitIpc.playlistGetTracks(nav.playlistId);
+          if (!cancelled) {
+            dispatch({ type: "setPlaylistTracks", tracks });
+          }
+        }
+      } catch (err: unknown) {
+        if (!cancelled) {
+          reportError(err);
+        }
+      }
+    }
+
+    void loadDetail();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.nav, state.libraryRevision, reportError]);
+
+  useEffect(() => {
+    if (state.toast === null) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      dispatch({ type: "clearToast" });
+    }, 5000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [state.toast]);
+
+  const runSearch = useCallback(
+    (rawQuery: string) => {
+      const normalized = normalizeSearchQuery(rawQuery);
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current);
+      }
+
+      if (normalized.length === 0) {
+        dispatch({
+          type: "setSearchResults",
+          query: "",
+          tracks: [],
+          albums: [],
+          artists: [],
+        });
+        return;
+      }
+
+      dispatch({ type: "setSearchLoading", query: normalized });
+      dispatch({ type: "setNav", nav: { kind: "search", query: normalized } });
+
+      searchTimerRef.current = window.setTimeout(() => {
+        void Promise.all([
+          twilitIpc.librarySearch(normalized, SEARCH_LIMIT),
+          twilitIpc.librarySearchAlbums(normalized, 36),
+          twilitIpc.librarySearchArtists(normalized, 36),
+        ])
+          .then(([tracks, albums, artists]) => {
+            dispatch({
+              type: "setSearchResults",
+              query: normalized,
+              tracks,
+              albums,
+              artists,
+            });
+          })
+          .catch(reportError);
+      }, 90);
+    },
+    [reportError],
+  );
+
+  const actions = useMemo<TwilitActions>(
+    () => ({
+      setNav(nav) {
+        dispatch({ type: "setNav", nav });
+      },
+      setSort(sort) {
+        dispatch({ type: "setSort", sort });
+      },
+      toggleQueue(openFlag) {
+        dispatch({
+          type: "toggleQueue",
+          ...(openFlag !== undefined ? { open: openFlag } : {}),
+        });
+      },
+      dismissToast() {
+        dispatch({ type: "clearToast" });
+      },
+      async playTracks(trackIds, startIndex) {
+        if (trackIds.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.libraryPlayTrackIds(trackIds, startIndex);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async playShuffled(trackIds) {
+        if (trackIds.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.audioSetShuffle(true);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+          const randomStart = Math.floor(Math.random() * trackIds.length);
+          await twilitIpc.libraryPlayTrackIds(trackIds, randomStart);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async enqueueTracks(trackIds, playNext) {
+        if (trackIds.length === 0) {
+          return;
+        }
+        try {
+          await twilitIpc.libraryEnqueueTracks(trackIds, playNext);
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: playNext ? "Added to Play Next" : "Added to Queue",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async togglePlayPause() {
+        try {
+          await twilitIpc.audioTogglePlayPause();
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async nextTrack() {
+        try {
+          await twilitIpc.audioNext();
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async previousTrack() {
+        try {
+          await twilitIpc.audioPrevious();
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async seekMs(positionMs) {
+        try {
+          await twilitIpc.audioSeek(positionMs);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async jumpToQueueItem(index) {
+        try {
+          await twilitIpc.audioJumpTo(index);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async removeQueueItem(index) {
+        try {
+          await twilitIpc.audioRemoveQueueItem(index);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async clearQueue() {
+        try {
+          await twilitIpc.audioClearQueue();
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async setVolume(volume) {
+        try {
+          await twilitIpc.audioSetVolume(volume);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async toggleMute() {
+        try {
+          const next = !stateRef.current.snapshot.muted;
+          await twilitIpc.audioSetMute(next);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async cycleRepeat() {
+        try {
+          const next = nextRepeatMode(stateRef.current.snapshot.repeatMode);
+          await twilitIpc.audioSetRepeat(next);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async toggleShuffle() {
+        try {
+          const next = !stateRef.current.snapshot.shuffle;
+          await twilitIpc.audioSetShuffle(next);
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async toggleLiked(trackId, currentlyLiked) {
+        try {
+          await twilitIpc.librarySetLiked(trackId, !currentlyLiked);
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async openTrackAlbum(trackId) {
+        try {
+          const album = await twilitIpc.libraryGetTrackAlbum(trackId);
+          if (album !== null) {
+            dispatch({ type: "setNav", nav: { kind: "albumDetail", album } });
+          }
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async openTrackArtist(trackId) {
+        try {
+          const artist = await twilitIpc.libraryGetTrackArtist(trackId);
+          if (artist !== null) {
+            dispatch({
+              type: "setNav",
+              nav: { kind: "artistDetail", artist },
+            });
+          }
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      openAlbum(album) {
+        dispatch({ type: "setNav", nav: { kind: "albumDetail", album } });
+      },
+      openArtist(artist) {
+        dispatch({ type: "setNav", nav: { kind: "artistDetail", artist } });
+      },
+      async createPlaylist(name) {
+        const clean = name.trim();
+        if (clean.length === 0) {
+          return null;
+        }
+        try {
+          const created = await twilitIpc.playlistCreate(clean);
+          dispatch({ type: "bumpLibraryRevision" });
+          dispatch({
+            type: "setNav",
+            nav: { kind: "playlist", playlistId: created.id },
+          });
+          return created.id;
+        } catch (err: unknown) {
+          reportError(err);
+          return null;
+        }
+      },
+      async renamePlaylist(playlistId, name) {
+        try {
+          await twilitIpc.playlistRename(playlistId, name);
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async deletePlaylist(playlistId) {
+        try {
+          await twilitIpc.playlistDelete(playlistId);
+          if (
+            stateRef.current.nav.kind === "playlist" &&
+            stateRef.current.nav.playlistId === playlistId
+          ) {
+            dispatch({ type: "setNav", nav: { kind: "songs" } });
+          }
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async addTrackToPlaylist(playlistId, trackId) {
+        try {
+          await twilitIpc.playlistAddTrack(playlistId, trackId);
+          dispatch({ type: "bumpLibraryRevision" });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "Added track to playlist",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async removeTrackFromPlaylist(playlistId, position) {
+        try {
+          await twilitIpc.playlistRemoveTrack(playlistId, position);
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async reorderPlaylistTrack(playlistId, fromIndex, toIndex) {
+        try {
+          await twilitIpc.playlistReorderTrack(playlistId, fromIndex, toIndex);
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async pickAndAddMusicFolder() {
+        try {
+          const selected = await open({
+            directory: true,
+            multiple: false,
+            title: "Select Music Folder",
+          });
+          if (typeof selected !== "string" || selected.trim().length === 0) {
+            return;
+          }
+          await twilitIpc.libraryAddRoot(selected);
+          dispatch({ type: "scanStarted" });
+          const summary = await twilitIpc.libraryScanAll();
+          dispatch({ type: "scanCompleted", summary });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async removeMusicFolder(path) {
+        try {
+          await twilitIpc.libraryRemoveRoot(path);
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async rescanLibrary() {
+        try {
+          dispatch({ type: "scanStarted" });
+          const summary = await twilitIpc.libraryScanAll();
+          dispatch({ type: "scanCompleted", summary });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      runSearch,
+    }),
+    [reportError, runSearch],
+  );
+
+  const value = useMemo<TwilitContextValue>(
+    () => ({ state, actions, searchInputRef }),
+    [state, actions],
+  );
+
+  return (
+    <TwilitContext.Provider value={value}>{children}</TwilitContext.Provider>
+  );
+}

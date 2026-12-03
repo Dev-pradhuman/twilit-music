@@ -376,4 +376,65 @@ mod tests {
         assert_eq!(out, [0.5, -0.5, 0.0, 0.0]);
         assert_eq!(dsp.epoch_and_frames(), (active_epoch, 1));
     }
+
+    #[test]
+    fn queue_supports_enqueue_jump_remove_clear_and_like_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav1 = dir.path().join("q1.wav");
+        let wav2 = dir.path().join("q2.wav");
+        let wav3 = dir.path().join("q3.wav");
+        write_synthetic_wav(&wav1, 48_000, 2, 440.0, 120);
+        write_synthetic_wav(&wav2, 48_000, 2, 550.0, 120);
+        write_synthetic_wav(&wav3, 48_000, 2, 660.0, 120);
+
+        let mut q = PlaybackQueue::new();
+        q.set_items(
+            vec![
+                dummy_queue_item("t1", &wav1, 120),
+                dummy_queue_item("t3", &wav3, 120),
+            ],
+            0,
+        );
+        q.enqueue_items(vec![dummy_queue_item("t2", &wav2, 120)], true);
+        let ids: Vec<String> = q
+            .ordered_items()
+            .into_iter()
+            .map(|item| item.track.id.0)
+            .collect();
+        assert_eq!(ids, vec!["t1", "t2", "t3"]);
+        assert_eq!(q.remove_at(2), Some(false));
+        assert!(q.set_track_liked(&TrackId("t1".to_owned()), true));
+        assert!(q.current().expect("current").track.is_liked);
+
+        let (mut engine, _tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+
+        engine
+            .enqueue(
+                vec![
+                    dummy_queue_item("t1", &wav1, 120),
+                    dummy_queue_item("t2", &wav2, 120),
+                ],
+                false,
+            )
+            .expect("enqueue");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(engine.queue().len(), 2);
+
+        engine.jump_to(1).expect("jump to index 1");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(engine.snapshot().current_index, Some(1));
+
+        engine.clear_queue().expect("clear queue");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(engine.queue().is_empty());
+        assert_eq!(engine.snapshot().state, PlaybackState::Stopped);
+        engine.shutdown();
+    }
 }

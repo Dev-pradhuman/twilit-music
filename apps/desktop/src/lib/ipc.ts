@@ -1,0 +1,198 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AlbumSummary,
+  AppPaths,
+  ArtistSummary,
+  CanonicalTrack,
+  DbHealth,
+  DomainEvent,
+  HealthStatus,
+  LibraryRoot,
+  PlaybackSnapshot,
+  Playlist,
+  QueueItem,
+  RepeatMode,
+  ScanSummary,
+  TrackSort,
+} from "../bindings";
+
+const DOMAIN_EVENT_CHANNEL = "twilit://domain-event";
+
+async function invokeVoid(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<void> {
+  await invoke(cmd, args);
+}
+
+/** Strongly typed Tauri v2 IPC boundary mapped 1:1 to Rust commands and `ts-rs` DTOs. */
+export const twilitIpc = {
+  healthCheck(): Promise<HealthStatus> {
+    return invoke<HealthStatus>("health_check");
+  },
+  dbHealthCheck(): Promise<DbHealth> {
+    return invoke<DbHealth>("db_health_check");
+  },
+  getAppPaths(): Promise<AppPaths> {
+    return invoke<AppPaths>("get_app_paths");
+  },
+  audioSnapshot(): Promise<PlaybackSnapshot> {
+    return invoke<PlaybackSnapshot>("audio_snapshot");
+  },
+  audioQueue(): Promise<QueueItem[]> {
+    return invoke<QueueItem[]>("audio_queue");
+  },
+  audioTogglePlayPause(): Promise<void> {
+    return invokeVoid("audio_toggle_play_pause");
+  },
+  audioStop(): Promise<void> {
+    return invokeVoid("audio_stop");
+  },
+  audioSeek(positionMs: number): Promise<void> {
+    return invokeVoid("audio_seek", {
+      positionMs: Math.max(0, Math.round(positionMs)),
+    });
+  },
+  audioNext(): Promise<void> {
+    return invokeVoid("audio_next");
+  },
+  audioPrevious(): Promise<void> {
+    return invokeVoid("audio_previous");
+  },
+  audioJumpTo(index: number): Promise<void> {
+    return invokeVoid("audio_jump_to", { index });
+  },
+  audioRemoveQueueItem(index: number): Promise<void> {
+    return invokeVoid("audio_remove_queue_item", { index });
+  },
+  audioClearQueue(): Promise<void> {
+    return invokeVoid("audio_clear_queue");
+  },
+  audioSetVolume(volume: number): Promise<void> {
+    return invokeVoid("audio_set_volume", { volume });
+  },
+  audioSetMute(muted: boolean): Promise<void> {
+    return invokeVoid("audio_set_mute", { muted });
+  },
+  audioSetRepeat(mode: RepeatMode): Promise<void> {
+    return invokeVoid("audio_set_repeat", { mode });
+  },
+  audioSetShuffle(enabled: boolean): Promise<void> {
+    return invokeVoid("audio_set_shuffle", { enabled });
+  },
+  libraryAddRoot(path: string): Promise<LibraryRoot> {
+    return invoke<LibraryRoot>("library_add_root", { path });
+  },
+  libraryRemoveRoot(path: string): Promise<boolean> {
+    return invoke<boolean>("library_remove_root", { path });
+  },
+  libraryListRoots(): Promise<LibraryRoot[]> {
+    return invoke<LibraryRoot[]>("library_list_roots");
+  },
+  libraryScanAll(): Promise<ScanSummary> {
+    return invoke<ScanSummary>("library_scan_all");
+  },
+  libraryListTracks(
+    limit: number,
+    offset: number,
+    sort?: TrackSort,
+  ): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_list_tracks", {
+      limit,
+      offset,
+      sort: sort ?? null,
+    });
+  },
+  libraryListAlbums(limit: number, offset: number): Promise<AlbumSummary[]> {
+    return invoke<AlbumSummary[]>("library_list_albums", { limit, offset });
+  },
+  libraryListArtists(limit: number, offset: number): Promise<ArtistSummary[]> {
+    return invoke<ArtistSummary[]>("library_list_artists", { limit, offset });
+  },
+  libraryGetAlbumTracks(albumId: string): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_get_album_tracks", { albumId });
+  },
+  libraryGetArtistTracks(artistId: string): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_get_artist_tracks", { artistId });
+  },
+  libraryGetTrackAlbum(trackId: string): Promise<AlbumSummary | null> {
+    return invoke<AlbumSummary | null>("library_get_track_album", { trackId });
+  },
+  libraryGetTrackArtist(trackId: string): Promise<ArtistSummary | null> {
+    return invoke<ArtistSummary | null>("library_get_track_artist", {
+      trackId,
+    });
+  },
+  librarySearch(query: string, limit: number): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_search", { query, limit });
+  },
+  librarySearchAlbums(query: string, limit: number): Promise<AlbumSummary[]> {
+    return invoke<AlbumSummary[]>("library_search_albums", { query, limit });
+  },
+  librarySearchArtists(query: string, limit: number): Promise<ArtistSummary[]> {
+    return invoke<ArtistSummary[]>("library_search_artists", { query, limit });
+  },
+  librarySetLiked(trackId: string, liked: boolean): Promise<void> {
+    return invokeVoid("library_set_liked", { trackId, liked });
+  },
+  libraryListLiked(limit: number, offset: number): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_list_liked", { limit, offset });
+  },
+  libraryPlayTrackIds(
+    trackIds: string[],
+    startIndex: number,
+  ): Promise<void> {
+    return invokeVoid("library_play_track_ids", { trackIds, startIndex });
+  },
+  libraryEnqueueTracks(trackIds: string[], playNext: boolean): Promise<void> {
+    return invokeVoid("library_enqueue_tracks", { trackIds, playNext });
+  },
+  libraryResolveArtworkPath(artworkHash: string): Promise<string | null> {
+    return invoke<string | null>("library_resolve_artwork_path", {
+      artworkHash,
+    });
+  },
+  playlistList(): Promise<Playlist[]> {
+    return invoke<Playlist[]>("playlist_list");
+  },
+  playlistCreate(name: string, description?: string): Promise<Playlist> {
+    return invoke<Playlist>("playlist_create", {
+      name,
+      description: description ?? null,
+    });
+  },
+  playlistGetTracks(playlistId: string): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("playlist_get_tracks", { playlistId });
+  },
+  playlistAddTrack(playlistId: string, trackId: string): Promise<void> {
+    return invokeVoid("playlist_add_track", { playlistId, trackId });
+  },
+  playlistRemoveTrack(playlistId: string, position: number): Promise<boolean> {
+    return invoke<boolean>("playlist_remove_track", { playlistId, position });
+  },
+  playlistReorderTrack(
+    playlistId: string,
+    fromIndex: number,
+    toIndex: number,
+  ): Promise<void> {
+    return invokeVoid("playlist_reorder_track", {
+      playlistId,
+      fromIndex,
+      toIndex,
+    });
+  },
+  playlistRename(playlistId: string, name: string): Promise<Playlist> {
+    return invoke<Playlist>("playlist_rename", { playlistId, name });
+  },
+  playlistDelete(playlistId: string): Promise<boolean> {
+    return invoke<boolean>("playlist_delete", { playlistId });
+  },
+  subscribeDomainEvents(
+    handler: (event: DomainEvent) => void,
+  ): Promise<UnlistenFn> {
+    return listen<DomainEvent>(DOMAIN_EVENT_CHANNEL, (ev) => {
+      handler(ev.payload);
+    });
+  },
+};

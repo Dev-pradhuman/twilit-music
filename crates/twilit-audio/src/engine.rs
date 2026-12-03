@@ -31,6 +31,17 @@ enum EngineCommand {
         items: Vec<QueueItem>,
         start_index: usize,
     },
+    Enqueue {
+        items: Vec<QueueItem>,
+        play_next: bool,
+    },
+    JumpTo(usize),
+    RemoveAt(usize),
+    ClearQueue,
+    UpdateTrackLiked {
+        track_id: TrackId,
+        liked: bool,
+    },
     Play,
     Pause,
     TogglePlayPause,
@@ -73,6 +84,7 @@ pub struct AudioEngine {
     cmd_tx: Sender<EngineCommand>,
     event_rx: Receiver<DomainEvent>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
+    queue_items: Arc<Mutex<Vec<QueueItem>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -119,12 +131,21 @@ impl AudioEngine {
         };
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
         let snapshot_worker = Arc::clone(&snapshot);
+        let queue_items = Arc::new(Mutex::new(Vec::new()));
+        let queue_worker = Arc::clone(&queue_items);
 
         let worker = thread::Builder::new()
             .name("twilit-audio-worker".to_owned())
             .spawn(move || {
-                let mut runner =
-                    AudioWorker::new(producer, output, dsp, cmd_rx, event_tx, snapshot_worker);
+                let mut runner = AudioWorker::new(
+                    producer,
+                    output,
+                    dsp,
+                    cmd_rx,
+                    event_tx,
+                    snapshot_worker,
+                    queue_worker,
+                );
                 runner.run();
             })?;
 
@@ -132,6 +153,7 @@ impl AudioEngine {
             cmd_tx,
             event_rx,
             snapshot,
+            queue_items,
             worker: Some(worker),
         })
     }
@@ -151,9 +173,43 @@ impl AudioEngine {
         }
     }
 
+    /// Returns the active playback queue in current play order.
+    #[must_use]
+    pub fn queue(&self) -> Vec<QueueItem> {
+        match self.queue_items.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     /// Replaces the playback queue and starts playing from `start_index`.
     pub fn play_queue(&self, items: Vec<QueueItem>, start_index: usize) -> Result<(), AudioError> {
         self.send_cmd(EngineCommand::PlayQueue { items, start_index })
+    }
+
+    /// Enqueues items either immediately after the current track or at the end of the queue.
+    pub fn enqueue(&self, items: Vec<QueueItem>, play_next: bool) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::Enqueue { items, play_next })
+    }
+
+    /// Jumps directly to a `0`-based index in the active playback queue.
+    pub fn jump_to(&self, index: usize) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::JumpTo(index))
+    }
+
+    /// Removes the `0`-based item from the active playback queue.
+    pub fn remove_queue_item(&self, index: usize) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::RemoveAt(index))
+    }
+
+    /// Clears all items from the active playback queue and stops playback.
+    pub fn clear_queue(&self) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::ClearQueue)
+    }
+
+    /// Synchronizes liked state for any matching track inside the active queue/track metadata.
+    pub fn set_track_liked(&self, track_id: TrackId, liked: bool) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::UpdateTrackLiked { track_id, liked })
     }
 
     /// Convenience helper for playing local filesystem audio paths sequentially.
@@ -302,6 +358,7 @@ struct AudioWorker {
     cmd_rx: Receiver<EngineCommand>,
     event_tx: Sender<DomainEvent>,
     shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
+    shared_queue: Arc<Mutex<Vec<QueueItem>>>,
     queue: PlaybackQueue,
     state: PlaybackState,
     active_epoch: u16,
@@ -321,6 +378,7 @@ impl AudioWorker {
         cmd_rx: Receiver<EngineCommand>,
         event_tx: Sender<DomainEvent>,
         shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
+        shared_queue: Arc<Mutex<Vec<QueueItem>>>,
     ) -> Self {
         let out_spec = output.spec();
         let active_epoch = dsp.active_epoch();
@@ -332,6 +390,7 @@ impl AudioWorker {
             cmd_rx,
             event_tx,
             shared_snapshot,
+            shared_queue,
             queue: PlaybackQueue::new(),
             state: PlaybackState::Stopped,
             active_epoch,
@@ -398,6 +457,49 @@ impl AudioWorker {
                 self.queue.set_items(items, start_index);
                 self.emit_queue_updated();
                 self.start_current_queue_item();
+            }
+            EngineCommand::Enqueue { items, play_next } => {
+                let was_idle = self.queue.is_empty() && self.current_decoder.is_none();
+                self.queue.enqueue_items(items, play_next);
+                if was_idle && !self.queue.is_empty() {
+                    self.emit_queue_updated();
+                    self.start_current_queue_item();
+                } else {
+                    self.prefetched_next = None;
+                    self.ensure_prefetched_next();
+                    self.emit_queue_updated();
+                    self.refresh_snapshot();
+                }
+            }
+            EngineCommand::JumpTo(index) => {
+                if self.queue.set_current_index(index).is_some() {
+                    self.emit_queue_updated();
+                    self.start_current_queue_item();
+                }
+            }
+            EngineCommand::RemoveAt(index) => {
+                if let Some(current_affected) = self.queue.remove_at(index) {
+                    if self.queue.is_empty() {
+                        self.emit_queue_updated();
+                        self.stop_playback(true);
+                    } else if current_affected {
+                        self.emit_queue_updated();
+                        self.start_current_queue_item();
+                    } else {
+                        self.prefetched_next = None;
+                        self.ensure_prefetched_next();
+                        self.emit_queue_updated();
+                        self.refresh_snapshot();
+                    }
+                }
+            }
+            EngineCommand::ClearQueue => {
+                self.queue.clear();
+                self.emit_queue_updated();
+                self.stop_playback(true);
+            }
+            EngineCommand::UpdateTrackLiked { track_id, liked } => {
+                self.update_track_liked_state(&track_id, liked);
             }
             EngineCommand::Play => self.resume_or_start(),
             EngineCommand::Pause => self.pause_playback(),
@@ -858,9 +960,47 @@ impl AudioWorker {
         }
     }
 
+    fn update_track_liked_state(&mut self, track_id: &TrackId, liked: bool) {
+        let queue_changed = self.queue.set_track_liked(track_id, liked);
+        if let Some(active) = self.current_decoder.as_mut()
+            && &active.track.id == track_id
+        {
+            active.track.is_liked = liked;
+        }
+        if let Some(prefetched) = self.prefetched_next.as_mut()
+            && &prefetched.track.id == track_id
+        {
+            prefetched.track.is_liked = liked;
+        }
+
+        let mut active_updated: Option<CanonicalTrack> = None;
+        for span in &mut self.spans {
+            if &span.track.id == track_id {
+                span.track.is_liked = liked;
+                active_updated = Some(span.track.clone());
+            }
+        }
+
+        if queue_changed || active_updated.is_some() {
+            self.emit_queue_updated();
+            self.refresh_snapshot();
+            if let Some(track) = self.spans.front().map(|s| s.track.clone())
+                && &track.id == track_id
+            {
+                self.emit(DomainEvent::TrackChanged {
+                    track: Some(Box::new(track)),
+                });
+            }
+        }
+    }
+
     fn emit_queue_updated(&self) {
+        let items = self.queue.ordered_items();
+        if let Ok(mut guard) = self.shared_queue.lock() {
+            *guard = items.clone();
+        }
         self.emit(DomainEvent::QueueUpdated {
-            items: self.queue.ordered_items(),
+            items,
             current_index: self
                 .queue
                 .current_index()

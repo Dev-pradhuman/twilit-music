@@ -1,0 +1,415 @@
+import type {
+  AlbumSummary,
+  ArtistSummary,
+  CanonicalTrack,
+  DbHealth,
+  DomainEvent,
+  LibraryRoot,
+  PlaybackSnapshot,
+  Playlist,
+  QueueItem,
+  ScanSummary,
+  TrackSort,
+} from "../bindings";
+import { formatIpcError } from "../lib/format";
+
+export type NavView =
+  | { kind: "songs" }
+  | { kind: "albums" }
+  | { kind: "albumDetail"; album: AlbumSummary }
+  | { kind: "artists" }
+  | { kind: "artistDetail"; artist: ArtistSummary }
+  | { kind: "liked" }
+  | { kind: "playlist"; playlistId: string }
+  | { kind: "folders" }
+  | { kind: "search"; query: string };
+
+export interface ScanProgressState {
+  active: boolean;
+  scanned: number;
+  total: number | null;
+  currentPath: string | null;
+}
+
+export interface SearchResultsState {
+  query: string;
+  tracks: CanonicalTrack[];
+  albums: AlbumSummary[];
+  artists: ArtistSummary[];
+  loading: boolean;
+}
+
+export interface ToastMessage {
+  id: number;
+  tone: "error" | "info";
+  text: string;
+}
+
+export interface TwilitUiState {
+  initialized: boolean;
+  audioAvailable: boolean;
+  nav: NavView;
+  sort: TrackSort;
+  snapshot: PlaybackSnapshot;
+  queue: QueueItem[];
+  tracks: CanonicalTrack[];
+  albums: AlbumSummary[];
+  artists: ArtistSummary[];
+  likedTracks: CanonicalTrack[];
+  playlists: Playlist[];
+  playlistTracks: CanonicalTrack[];
+  albumTracks: CanonicalTrack[];
+  artistTracks: CanonicalTrack[];
+  roots: LibraryRoot[];
+  scanProgress: ScanProgressState;
+  lastScanSummary: ScanSummary | null;
+  searchResults: SearchResultsState;
+  queueOpen: boolean;
+  libraryRevision: number;
+  toast: ToastMessage | null;
+  nextToastId: number;
+  dbHealth: DbHealth | null;
+}
+
+export const INITIAL_SNAPSHOT: PlaybackSnapshot = {
+  state: "stopped",
+  currentTrack: null,
+  positionMs: 0,
+  durationMs: 0,
+  volume: 1.0,
+  muted: false,
+  shuffle: false,
+  repeatMode: "off",
+  queueLen: 0,
+  currentIndex: null,
+};
+
+export function createInitialUiState(): TwilitUiState {
+  return {
+    initialized: false,
+    audioAvailable: true,
+    nav: { kind: "songs" },
+    sort: "titleAsc",
+    snapshot: INITIAL_SNAPSHOT,
+    queue: [],
+    tracks: [],
+    albums: [],
+    artists: [],
+    likedTracks: [],
+    playlists: [],
+    playlistTracks: [],
+    albumTracks: [],
+    artistTracks: [],
+    roots: [],
+    scanProgress: {
+      active: false,
+      scanned: 0,
+      total: null,
+      currentPath: null,
+    },
+    lastScanSummary: null,
+    searchResults: {
+      query: "",
+      tracks: [],
+      albums: [],
+      artists: [],
+      loading: false,
+    },
+    queueOpen: false,
+    libraryRevision: 0,
+    toast: null,
+    nextToastId: 1,
+    dbHealth: null,
+  };
+}
+
+export type UiAction =
+  | { type: "bootstrap"; snapshot: PlaybackSnapshot; queue: QueueItem[]; dbHealth: DbHealth }
+  | { type: "setNav"; nav: NavView }
+  | { type: "setSort"; sort: TrackSort }
+  | { type: "setSnapshot"; snapshot: PlaybackSnapshot }
+  | { type: "setTracks"; tracks: CanonicalTrack[] }
+  | { type: "setAlbums"; albums: AlbumSummary[] }
+  | { type: "setArtists"; artists: ArtistSummary[] }
+  | { type: "setLikedTracks"; tracks: CanonicalTrack[] }
+  | { type: "setPlaylists"; playlists: Playlist[] }
+  | { type: "setPlaylistTracks"; tracks: CanonicalTrack[] }
+  | { type: "setAlbumTracks"; tracks: CanonicalTrack[] }
+  | { type: "setArtistTracks"; tracks: CanonicalTrack[] }
+  | { type: "setRoots"; roots: LibraryRoot[] }
+  | { type: "scanStarted" }
+  | { type: "scanCompleted"; summary: ScanSummary }
+  | { type: "setSearchLoading"; query: string }
+  | {
+      type: "setSearchResults";
+      query: string;
+      tracks: CanonicalTrack[];
+      albums: AlbumSummary[];
+      artists: ArtistSummary[];
+    }
+  | { type: "toggleQueue"; open?: boolean }
+  | { type: "bumpLibraryRevision" }
+  | { type: "setAudioAvailable"; available: boolean }
+  | { type: "pushToast"; tone: "error" | "info"; text: string }
+  | { type: "clearToast" }
+  | { type: "domainEvent"; event: DomainEvent };
+
+function updateLikedFlag(
+  tracks: CanonicalTrack[],
+  trackId: string,
+  liked: boolean,
+): CanonicalTrack[] {
+  let changed = false;
+  const next: CanonicalTrack[] = [];
+  for (const t of tracks) {
+    if (t.id === trackId && t.isLiked !== liked) {
+      changed = true;
+      next.push({ ...t, isLiked: liked });
+    } else {
+      next.push(t);
+    }
+  }
+  return changed ? next : tracks;
+}
+
+/** Applies canonical Rust `DomainEvent` updates to the UI projection state. */
+export function applyDomainEvent(
+  state: TwilitUiState,
+  event: DomainEvent,
+): TwilitUiState {
+  switch (event.type) {
+    case "playbackStateChanged":
+      return {
+        ...state,
+        audioAvailable: true,
+        snapshot: {
+          ...state.snapshot,
+          state: event.payload.state,
+        },
+      };
+
+    case "playbackPosition":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          positionMs: event.payload.positionMs,
+          durationMs: event.payload.durationMs,
+        },
+      };
+
+    case "trackChanged":
+      return {
+        ...state,
+        audioAvailable: true,
+        snapshot: {
+          ...state.snapshot,
+          currentTrack: event.payload.track,
+          positionMs: 0,
+          durationMs: event.payload.track?.durationMs ?? 0,
+        },
+      };
+
+    case "queueUpdated":
+      return {
+        ...state,
+        queue: event.payload.items,
+        snapshot: {
+          ...state.snapshot,
+          queueLen: event.payload.items.length,
+          currentIndex: event.payload.currentIndex,
+        },
+      };
+
+    case "libraryScanProgress": {
+      const done =
+        event.payload.total !== null &&
+        event.payload.scanned >= event.payload.total &&
+        event.payload.currentPath === null;
+      return {
+        ...state,
+        scanProgress: {
+          active: !done,
+          scanned: event.payload.scanned,
+          total: event.payload.total,
+          currentPath: event.payload.currentPath,
+        },
+      };
+    }
+
+    case "libraryUpdated":
+      return {
+        ...state,
+        scanProgress: {
+          ...state.scanProgress,
+          active: false,
+          currentPath: null,
+        },
+        libraryRevision: state.libraryRevision + 1,
+      };
+
+    case "errorOccurred": {
+      const toastId = state.nextToastId;
+      return {
+        ...state,
+        toast: {
+          id: toastId,
+          tone: "error",
+          text: formatIpcError(event.payload.error),
+        },
+        nextToastId: toastId + 1,
+      };
+    }
+  }
+}
+
+export function twilitUiReducer(
+  state: TwilitUiState,
+  action: UiAction,
+): TwilitUiState {
+  switch (action.type) {
+    case "bootstrap":
+      return {
+        ...state,
+        initialized: true,
+        snapshot: action.snapshot,
+        queue: action.queue,
+        dbHealth: action.dbHealth,
+      };
+    case "setNav":
+      return { ...state, nav: action.nav };
+    case "setSort":
+      return { ...state, sort: action.sort };
+    case "setSnapshot":
+      return { ...state, snapshot: action.snapshot };
+    case "setTracks":
+      return { ...state, tracks: action.tracks };
+    case "setAlbums":
+      return { ...state, albums: action.albums };
+    case "setArtists":
+      return { ...state, artists: action.artists };
+    case "setLikedTracks":
+      return { ...state, likedTracks: action.tracks };
+    case "setPlaylists":
+      return { ...state, playlists: action.playlists };
+    case "setPlaylistTracks":
+      return { ...state, playlistTracks: action.tracks };
+    case "setAlbumTracks":
+      return { ...state, albumTracks: action.tracks };
+    case "setArtistTracks":
+      return { ...state, artistTracks: action.tracks };
+    case "setRoots":
+      return { ...state, roots: action.roots };
+    case "scanStarted":
+      return {
+        ...state,
+        scanProgress: {
+          active: true,
+          scanned: 0,
+          total: null,
+          currentPath: null,
+        },
+      };
+    case "scanCompleted":
+      return {
+        ...state,
+        lastScanSummary: action.summary,
+        scanProgress: {
+          active: false,
+          scanned: action.summary.scannedFiles,
+          total: action.summary.scannedFiles,
+          currentPath: null,
+        },
+        libraryRevision: state.libraryRevision + 1,
+      };
+    case "setSearchLoading":
+      return {
+        ...state,
+        searchResults: {
+          ...state.searchResults,
+          query: action.query,
+          loading: true,
+        },
+      };
+    case "setSearchResults":
+      if (action.query !== state.searchResults.query && action.query !== "") {
+        return state;
+      }
+      return {
+        ...state,
+        searchResults: {
+          query: action.query,
+          tracks: action.tracks,
+          albums: action.albums,
+          artists: action.artists,
+          loading: false,
+        },
+      };
+    case "toggleQueue":
+      return {
+        ...state,
+        queueOpen: action.open ?? !state.queueOpen,
+      };
+    case "bumpLibraryRevision":
+      return {
+        ...state,
+        libraryRevision: state.libraryRevision + 1,
+      };
+    case "setAudioAvailable":
+      return {
+        ...state,
+        audioAvailable: action.available,
+      };
+    case "pushToast":
+      return {
+        ...state,
+        toast: {
+          id: state.nextToastId,
+          tone: action.tone,
+          text: action.text,
+        },
+        nextToastId: state.nextToastId + 1,
+      };
+    case "clearToast":
+      return { ...state, toast: null };
+    case "domainEvent":
+      return applyDomainEvent(state, action.event);
+  }
+}
+
+/** Optimistically mirrors a confirmed like-toggle across visible list projections after Rust persists it. */
+export function applyConfirmedLikeToLists(
+  state: TwilitUiState,
+  trackId: string,
+  liked: boolean,
+): TwilitUiState {
+  const tracks = updateLikedFlag(state.tracks, trackId, liked);
+  const albumTracks = updateLikedFlag(state.albumTracks, trackId, liked);
+  const artistTracks = updateLikedFlag(state.artistTracks, trackId, liked);
+  const playlistTracks = updateLikedFlag(state.playlistTracks, trackId, liked);
+  const searchTracks = updateLikedFlag(
+    state.searchResults.tracks,
+    trackId,
+    liked,
+  );
+  const currentTrack =
+    state.snapshot.currentTrack?.id === trackId
+      ? { ...state.snapshot.currentTrack, isLiked: liked }
+      : state.snapshot.currentTrack;
+
+  return {
+    ...state,
+    tracks,
+    albumTracks,
+    artistTracks,
+    playlistTracks,
+    searchResults: {
+      ...state.searchResults,
+      tracks: searchTracks,
+    },
+    snapshot: {
+      ...state.snapshot,
+      currentTrack,
+    },
+  };
+}

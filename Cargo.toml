@@ -58,5 +58,7 @@ symphonia = { version = "0.6", default-features = false, features = [
     "pcm",
 ] }
 tempfile = "3"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["protocol-asset"] }
 tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+souvlaki = "0.9"

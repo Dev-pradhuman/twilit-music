@@ -1,0 +1,166 @@
+import { FolderOpen, Heart, Music, Play, Shuffle } from "lucide-react";
+import type { TrackSort } from "../bindings";
+import { useTwilitStore } from "../state/context";
+import { TrackTable } from "./TrackTable";
+
+const SORT_OPTIONS: Array<{ value: TrackSort; label: string }> = [
+  { value: "titleAsc", label: "Title (A-Z)" },
+  { value: "artistAsc", label: "Artist" },
+  { value: "albumAsc", label: "Album" },
+  { value: "recentlyAddedDesc", label: "Recently Added" },
+];
+
+export function SongsView() {
+  const { state, actions } = useTwilitStore();
+  const trackIds = state.tracks.map((t) => t.id);
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] px-6 py-5">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-white">
+            All Songs
+          </h1>
+          <p className="mt-0.5 text-xs tabular-nums text-zinc-400">
+            {state.tracks.length.toLocaleString()} local tracks
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <select
+            aria-label="Sort tracks"
+            value={state.sort}
+            onChange={(e) => {
+              actions.setSort(e.target.value as TrackSort);
+            }}
+            className="h-9 rounded-lg border border-white/[0.08] bg-[#18181d] px-3 text-xs font-medium text-zinc-200 outline-none focus:border-violet-400/50"
+          >
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                Sort: {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            disabled={trackIds.length === 0}
+            onClick={() => {
+              void actions.playTracks(trackIds, 0);
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-violet-500 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-violet-400 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Play All
+          </button>
+
+          <button
+            type="button"
+            disabled={trackIds.length === 0}
+            onClick={() => {
+              void actions.playShuffled(trackIds);
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#18181d] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#222229] disabled:opacity-40"
+          >
+            <Shuffle className="h-3.5 w-3.5" />
+            Shuffle
+          </button>
+        </div>
+      </div>
+
+      <TrackTable
+        tracks={state.tracks}
+        emptyState={
+          <div className="max-w-sm text-center">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#18181d] text-violet-400">
+              <Music className="h-6 w-6" />
+            </div>
+            <h2 className="text-base font-semibold text-zinc-100">
+              Your local library is empty
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+              Add a local music directory containing MP3, FLAC, WAV, M4A, or Ogg
+              files to start listening offline.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                actions.setNav({ kind: "folders" });
+              }}
+              className="mt-4 inline-flex items-center gap-2 rounded-lg bg-violet-500 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-violet-400"
+            >
+              <FolderOpen className="h-4 w-4" />
+              Manage Music Folders
+            </button>
+          </div>
+        }
+      />
+    </section>
+  );
+}
+
+export function LikedView() {
+  const { state, actions } = useTwilitStore();
+  const trackIds = state.likedTracks.map((t) => t.id);
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] px-6 py-5">
+        <div className="flex items-center gap-3.5">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/30 to-indigo-500/20 text-violet-300 ring-1 ring-violet-400/30">
+            <Heart className="h-5 w-5 fill-current" />
+          </div>
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-white">
+              Liked Songs
+            </h1>
+            <p className="mt-0.5 text-xs tabular-nums text-zinc-400">
+              {state.likedTracks.length.toLocaleString()} favorite tracks
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            disabled={trackIds.length === 0}
+            onClick={() => {
+              void actions.playTracks(trackIds, 0);
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-violet-500 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-violet-400 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Play Liked
+          </button>
+          <button
+            type="button"
+            disabled={trackIds.length === 0}
+            onClick={() => {
+              void actions.playShuffled(trackIds);
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#18181d] px-3.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#222229] disabled:opacity-40"
+          >
+            <Shuffle className="h-3.5 w-3.5" />
+            Shuffle
+          </button>
+        </div>
+      </div>
+
+      <TrackTable
+        tracks={state.likedTracks}
+        emptyState={
+          <div className="max-w-sm text-center">
+            <Heart className="mx-auto mb-2.5 h-8 w-8 text-zinc-600" />
+            <p className="text-sm font-medium text-zinc-300">
+              No liked songs yet
+            </p>
+            <p className="mt-1 text-xs text-zinc-500">
+              Click the heart icon on any track or in the player bar to save
+              favorites here.
+            </p>
+          </div>
+        }
+      />
+    </section>
+  );
+}

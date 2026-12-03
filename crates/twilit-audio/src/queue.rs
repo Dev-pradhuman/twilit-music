@@ -1,7 +1,7 @@
 //! Deterministic playback queue with reversible shuffle and repeat modes.
 
 use rand::seq::SliceRandom;
-use twilit_core::{QueueItem, RepeatMode};
+use twilit_core::{QueueItem, RepeatMode, TrackId};
 
 /// Threshold in milliseconds beyond which `Previous` restarts the current track.
 pub const PREVIOUS_RESTART_THRESHOLD_MS: u64 = 3_000;
@@ -69,6 +69,73 @@ impl PlaybackQueue {
         self.original_items.clear();
         self.play_order.clear();
         self.current_pos = None;
+    }
+
+    /// Inserts items immediately after the current track (`play_next = true`) or appends them.
+    pub fn enqueue_items(&mut self, items: Vec<QueueItem>, play_next: bool) {
+        if items.is_empty() {
+            return;
+        }
+        if self.original_items.is_empty() {
+            self.set_items(items, 0);
+            return;
+        }
+
+        let start_orig = self.original_items.len();
+        let added_len = items.len();
+        self.original_items.extend(items);
+        let new_indices = start_orig..(start_orig + added_len);
+
+        if play_next {
+            let insert_at = self
+                .current_pos
+                .map_or(0, |pos| pos.saturating_add(1).min(self.play_order.len()));
+            self.play_order.splice(insert_at..insert_at, new_indices);
+        } else {
+            self.play_order.extend(new_indices);
+        }
+    }
+
+    /// Removes an item at active `play_order` position, returning `Some(true)` if the current track changed.
+    pub fn remove_at(&mut self, active_pos: usize) -> Option<bool> {
+        let orig_idx = *self.play_order.get(active_pos)?;
+        self.play_order.remove(active_pos);
+        self.original_items.remove(orig_idx);
+
+        for idx in &mut self.play_order {
+            if *idx > orig_idx {
+                *idx -= 1;
+            }
+        }
+
+        if self.play_order.is_empty() {
+            self.current_pos = None;
+            return Some(true);
+        }
+
+        match self.current_pos {
+            Some(cur) if active_pos < cur => {
+                self.current_pos = Some(cur - 1);
+                Some(false)
+            }
+            Some(cur) if active_pos == cur => {
+                self.current_pos = Some(cur.min(self.play_order.len().saturating_sub(1)));
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Synchronizes liked state for matching track IDs inside the queue.
+    pub fn set_track_liked(&mut self, track_id: &TrackId, liked: bool) -> bool {
+        let mut changed = false;
+        for item in &mut self.original_items {
+            if &item.track.id == track_id && item.track.is_liked != liked {
+                item.track.is_liked = liked;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Number of items in the queue.

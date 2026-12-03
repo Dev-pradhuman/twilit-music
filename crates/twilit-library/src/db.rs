@@ -383,21 +383,74 @@ impl LibraryDb {
              ORDER BY al.title COLLATE NOCASE ASC, artist_name COLLATE NOCASE ASC
              LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![i64::from(limit), i64::from(offset)], |row| {
-            let track_count_i64: i64 = row.get(4)?;
-            let dur_i64: i64 = row.get(5)?;
-            Ok(AlbumSummary {
-                id: AlbumId(row.get(0)?),
-                title: row.get(1)?,
-                artist: row.get(2)?,
-                year: row
-                    .get::<_, Option<i64>>(3)?
-                    .and_then(|v| u32::try_from(v).ok()),
-                track_count: u32::try_from(track_count_i64).unwrap_or(0),
-                total_duration_ms: u64::try_from(dur_i64).unwrap_or(0),
-                artwork_hash: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![i64::from(limit), i64::from(offset)],
+            row_to_album_summary,
+        )?;
+        collect_rows(rows)
+    }
+
+    /// Resolves the canonical `AlbumSummary` associated with a track ID.
+    pub fn get_track_album(
+        &self,
+        track_id: &TrackId,
+    ) -> Result<Option<AlbumSummary>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                al.id,
+                al.title,
+                COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                al.year,
+                COUNT(t.id) AS track_count,
+                COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms,
+                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash
+             FROM albums al
+             JOIN tracks t ON t.album_id = al.id
+             LEFT JOIN artists ar ON ar.id = al.artist_id
+             WHERE al.id = (SELECT album_id FROM tracks WHERE id = ?1)
+             GROUP BY al.id",
+        )?;
+        stmt.query_row(params![track_id.as_str()], row_to_album_summary)
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Searches indexed albums matching an FTS5 query across track title/artist/album/genre.
+    pub fn search_albums_fts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<AlbumSummary>, LibraryError> {
+        let Some(fts_query) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                al.id,
+                al.title,
+                COALESCE(ar.name, 'Unknown Artist') AS artist_name,
+                al.year,
+                COUNT(t.id) AS track_count,
+                COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms,
+                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash
+             FROM albums al
+             JOIN tracks t ON t.album_id = al.id
+             LEFT JOIN artists ar ON ar.id = al.artist_id
+             WHERE al.id IN (
+                 SELECT DISTINCT matched.album_id
+                 FROM tracks_fts fts
+                 JOIN tracks matched ON matched.rowid = fts.rowid
+                 WHERE tracks_fts MATCH ?1 AND matched.album_id IS NOT NULL
+             )
+             GROUP BY al.id
+             ORDER BY al.title COLLATE NOCASE ASC, artist_name COLLATE NOCASE ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, limit_i64], row_to_album_summary)?;
         collect_rows(rows)
     }
 
@@ -422,16 +475,66 @@ impl LibraryDb {
              ORDER BY ar.name COLLATE NOCASE ASC
              LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![i64::from(limit), i64::from(offset)], |row| {
-            let album_count_i64: i64 = row.get(2)?;
-            let track_count_i64: i64 = row.get(3)?;
-            Ok(ArtistSummary {
-                id: ArtistId(row.get(0)?),
-                name: row.get(1)?,
-                album_count: u32::try_from(album_count_i64).unwrap_or(0),
-                track_count: u32::try_from(track_count_i64).unwrap_or(0),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![i64::from(limit), i64::from(offset)],
+            row_to_artist_summary,
+        )?;
+        collect_rows(rows)
+    }
+
+    /// Resolves the canonical `ArtistSummary` associated with a track ID.
+    pub fn get_track_artist(
+        &self,
+        track_id: &TrackId,
+    ) -> Result<Option<ArtistSummary>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                ar.id,
+                ar.name,
+                COUNT(DISTINCT t.album_id) AS album_count,
+                COUNT(t.id) AS track_count
+             FROM artists ar
+             JOIN tracks t ON t.artist_id = ar.id
+             WHERE ar.id = (SELECT artist_id FROM tracks WHERE id = ?1)
+             GROUP BY ar.id",
+        )?;
+        stmt.query_row(params![track_id.as_str()], row_to_artist_summary)
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Searches indexed artists matching an FTS5 query across track title/artist/album/genre.
+    pub fn search_artists_fts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ArtistSummary>, LibraryError> {
+        let Some(fts_query) = sanitize_fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                ar.id,
+                ar.name,
+                COUNT(DISTINCT t.album_id) AS album_count,
+                COUNT(t.id) AS track_count
+             FROM artists ar
+             JOIN tracks t ON t.artist_id = ar.id
+             WHERE ar.id IN (
+                 SELECT DISTINCT matched.artist_id
+                 FROM tracks_fts fts
+                 JOIN tracks matched ON matched.rowid = fts.rowid
+                 WHERE tracks_fts MATCH ?1 AND matched.artist_id IS NOT NULL
+             )
+             GROUP BY ar.id
+             ORDER BY ar.name COLLATE NOCASE ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_query, limit_i64], row_to_artist_summary)?;
         collect_rows(rows)
     }
 
@@ -1103,6 +1206,33 @@ fn row_to_library_root(row: &Row<'_>) -> rusqlite::Result<LibraryRoot> {
         enabled: enabled_i64 != 0,
         last_scanned_unix: row.get(3)?,
         created_at_unix: row.get(4)?,
+    })
+}
+
+fn row_to_album_summary(row: &Row<'_>) -> rusqlite::Result<AlbumSummary> {
+    let track_count_i64: i64 = row.get(4)?;
+    let dur_i64: i64 = row.get(5)?;
+    Ok(AlbumSummary {
+        id: AlbumId(row.get(0)?),
+        title: row.get(1)?,
+        artist: row.get(2)?,
+        year: row
+            .get::<_, Option<i64>>(3)?
+            .and_then(|v| u32::try_from(v).ok()),
+        track_count: u32::try_from(track_count_i64).unwrap_or(0),
+        total_duration_ms: u64::try_from(dur_i64).unwrap_or(0),
+        artwork_hash: row.get(6)?,
+    })
+}
+
+fn row_to_artist_summary(row: &Row<'_>) -> rusqlite::Result<ArtistSummary> {
+    let album_count_i64: i64 = row.get(2)?;
+    let track_count_i64: i64 = row.get(3)?;
+    Ok(ArtistSummary {
+        id: ArtistId(row.get(0)?),
+        name: row.get(1)?,
+        album_count: u32::try_from(album_count_i64).unwrap_or(0),
+        track_count: u32::try_from(track_count_i64).unwrap_or(0),
     })
 }
 

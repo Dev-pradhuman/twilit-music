@@ -10,7 +10,9 @@ tauri-build.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+souvlaki.workspace = true
 tauri.workspace = true
+tauri-plugin-dialog.workspace = true
 tracing.workspace = true
 twilit-audio.workspace = true
 twilit-core.workspace = true

@@ -304,10 +304,27 @@ mod tests {
         assert_eq!(albums[0].track_count, 1);
         let album_tracks = db.get_album_tracks(&albums[0].id).expect("album tracks");
         assert_eq!(album_tracks.len(), 1);
+        assert_eq!(
+            db.get_track_album(&track.id).expect("track album"),
+            Some(albums[0].clone())
+        );
+        assert_eq!(
+            db.search_albums_fts("solstice", 10).expect("search albums"),
+            albums
+        );
 
         let artists = db.list_artists(20, 0).expect("list artists");
         assert_eq!(artists.len(), 1);
         assert_eq!(artists[0].track_count, 1);
+        assert_eq!(
+            db.get_track_artist(&track.id).expect("track artist"),
+            Some(artists[0].clone())
+        );
+        assert_eq!(
+            db.search_artists_fts("starlight", 10)
+                .expect("search artists"),
+            artists
+        );
         assert_eq!(
             db.get_artist_tracks(&artists[0].id)
                 .expect("artist tracks")

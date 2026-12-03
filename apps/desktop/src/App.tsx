@@ -1,147 +1,159 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import type { AppError, AppPaths, DbHealth, HealthStatus } from "./bindings";
+import { useEffect, useRef } from "react";
+import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { isEditableTarget } from "./lib/format";
+import { TwilitProvider } from "./state/TwilitProvider";
+import { useTwilitStore } from "./state/context";
+import { AlbumsView } from "./components/AlbumsView";
+import { ArtistsView } from "./components/ArtistsView";
+import {
+  AlbumDetailView,
+  ArtistDetailView,
+  PlaylistDetailView,
+} from "./components/DetailViews";
+import { FoldersView } from "./components/FoldersView";
+import { NowPlayingBar } from "./components/NowPlayingBar";
+import { QueueDrawer } from "./components/QueueDrawer";
+import { SearchHeader } from "./components/SearchHeader";
+import { SearchView } from "./components/SearchView";
+import { Sidebar } from "./components/Sidebar";
+import { LikedView, SongsView } from "./components/SongsView";
 
-interface DiagnosticsPayload {
-  core: HealthStatus;
-  db: DbHealth;
-  paths: AppPaths;
-}
-
-type DiagnosticsState =
-  | { kind: "loading" }
-  | { kind: "ready"; data: DiagnosticsPayload }
-  | { kind: "error"; message: string };
-
-function formatIpcError(err: unknown): string {
-  if (typeof err === "object" && err !== null && "code" in err && "message" in err) {
-    const appErr = err as AppError;
-    return `[${appErr.code}] ${appErr.message}`;
-  }
-  return err instanceof Error ? err.message : String(err);
-}
-
-export function App() {
-  const [state, setState] = useState<DiagnosticsState>({ kind: "loading" });
+function DesktopShell() {
+  const { state, actions, searchInputRef } = useTwilitStore();
+  const stateRef = useRef(state);
 
   useEffect(() => {
-    let cancelled = false;
+    stateRef.current = state;
+  }, [state]);
 
-    async function loadDiagnostics() {
-      try {
-        const [core, db, paths] = await Promise.all([
-          invoke<HealthStatus>("health_check"),
-          invoke<DbHealth>("db_health_check"),
-          invoke<AppPaths>("get_app_paths"),
-        ]);
-        if (!cancelled) {
-          setState({ kind: "ready", data: { core, db, paths } });
-        }
-      } catch (err: unknown) {
-        if (!cancelled) {
-          setState({ kind: "error", message: formatIpcError(err) });
-        }
+  useEffect(() => {
+    function handleKeyDown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (isEditableTarget(e.target)) {
+        return;
+      }
+
+      if (e.key === "/") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (e.code === "Space" || e.key === " ") {
+        e.preventDefault();
+        void actions.togglePlayPause();
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        const cur = stateRef.current.snapshot.positionMs;
+        void actions.seekMs(Math.max(0, cur - 5_000));
+        return;
+      }
+
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        const { positionMs, durationMs } = stateRef.current.snapshot;
+        const next =
+          durationMs > 0
+            ? Math.min(durationMs, positionMs + 5_000)
+            : positionMs + 5_000;
+        void actions.seekMs(next);
+        return;
+      }
+
+      if (e.key === "m" || e.key === "M") {
+        e.preventDefault();
+        void actions.toggleMute();
       }
     }
 
-    void loadDiagnostics();
-
+    window.addEventListener("keydown", handleKeyDown);
     return () => {
-      cancelled = true;
+      window.removeEventListener("keydown", handleKeyDown);
     };
-  }, []);
+  }, [actions, searchInputRef]);
+
+  function renderMainView() {
+    switch (state.nav.kind) {
+      case "songs":
+        return <SongsView />;
+      case "albums":
+        return <AlbumsView />;
+      case "albumDetail":
+        return <AlbumDetailView album={state.nav.album} />;
+      case "artists":
+        return <ArtistsView />;
+      case "artistDetail":
+        return <ArtistDetailView artist={state.nav.artist} />;
+      case "liked":
+        return <LikedView />;
+      case "playlist":
+        return <PlaylistDetailView playlistId={state.nav.playlistId} />;
+      case "folders":
+        return <FoldersView />;
+      case "search":
+        return <SearchView query={state.nav.query} />;
+    }
+  }
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-zinc-950 p-6 text-zinc-100">
-      <section className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-6 shadow-lg">
-        <h1 className="text-xl font-semibold tracking-tight text-white">twilit-music</h1>
-        <p className="mt-1 text-sm text-zinc-400">Milestone 2 Foundational Diagnostics</p>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100 select-none">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <Sidebar />
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <SearchHeader />
+          <div className="relative flex min-h-0 flex-1 overflow-hidden">
+            <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              {renderMainView()}
+            </main>
+            <QueueDrawer />
 
-        <div className="mt-5 space-y-4 text-sm">
-          {state.kind === "loading" && (
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4 text-zinc-400">
-              Initializing Rust core and SQLite storage diagnostics...
-            </div>
-          )}
-
-          {state.kind === "ready" && (
-            <>
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
-                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
-                  Core Health
-                </h2>
-                <dl className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">App</dt>
-                    <dd className="font-mono text-zinc-100">{state.data.core.app}</dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">Core Version</dt>
-                    <dd className="font-mono text-zinc-100">{state.data.core.coreVersion}</dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">IPC Status</dt>
-                    <dd className="font-mono text-emerald-400">{state.data.core.status}</dd>
-                  </div>
-                </dl>
+            {state.toast !== null && (
+              <div
+                role="status"
+                className={`absolute right-4 bottom-4 z-40 flex max-w-md items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-2xl ${
+                  state.toast.tone === "error"
+                    ? "border-rose-500/40 bg-[#1c1215] text-rose-200"
+                    : "border-white/[0.12] bg-[#18181d] text-zinc-100"
+                }`}
+              >
+                {state.toast.tone === "error" ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                )}
+                <span className="truncate">{state.toast.text}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss notification"
+                  onClick={actions.dismissToast}
+                  className="ml-1 rounded p-0.5 text-zinc-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
-                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
-                  SQLite Storage
-                </h2>
-                <dl className="space-y-1.5">
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">Migration Status</dt>
-                    <dd className="font-mono text-emerald-400">
-                      {state.data.db.ok ? "ok" : "degraded"} (v{state.data.db.schemaVersion})
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">Journal / Foreign Keys</dt>
-                    <dd className="font-mono text-zinc-100">
-                      {state.data.db.journalMode.toUpperCase()} /{" "}
-                      {state.data.db.foreignKeysEnabled ? "ON" : "OFF"}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-zinc-400">Tracks / Playlists</dt>
-                    <dd className="font-mono text-zinc-100">
-                      {state.data.db.trackCount} / {state.data.db.playlistCount}
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-
-              <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-4">
-                <h2 className="mb-2 text-xs font-medium tracking-wider text-zinc-400 uppercase">
-                  Resolved OS Paths
-                </h2>
-                <dl className="space-y-1.5">
-                  <div>
-                    <dt className="text-xs text-zinc-400">Database</dt>
-                    <dd className="truncate font-mono text-xs text-zinc-200">
-                      {state.data.paths.dbPath}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs text-zinc-400">Artwork Cache</dt>
-                    <dd className="truncate font-mono text-xs text-zinc-200">
-                      {state.data.paths.artworkCacheDir}
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-            </>
-          )}
-
-          {state.kind === "error" && (
-            <div className="rounded-lg border border-rose-900 bg-zinc-950 p-4 text-rose-400">
-              Diagnostics unavailable: {state.message}
-            </div>
-          )}
+            )}
+          </div>
         </div>
-      </section>
-    </main>
+      </div>
+
+      <NowPlayingBar />
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <TwilitProvider>
+      <DesktopShell />
+    </TwilitProvider>
   );
 }
