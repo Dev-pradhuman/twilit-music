@@ -11,6 +11,7 @@ tauri-build.workspace = true
 [dependencies]
 tauri.workspace = true
 tracing.workspace = true
+twilit-audio.workspace = true
 twilit-core.workspace = true
 twilit-library.workspace = true
 

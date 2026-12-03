@@ -1,15 +1,24 @@
 //! Headless verification CLI for `twilit-music`.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use twilit_core::{AppPaths, HealthStatus};
+use std::time::{Duration, Instant};
+use twilit_audio::AudioEngine;
+use twilit_core::{AppPaths, DomainEvent, HealthStatus, PlaybackState};
 use twilit_library::{DbHealth, LibraryDb, LibraryError};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum CliCommand {
     Help,
     Status,
-    CheckDb { db_path: Option<PathBuf> },
+    CheckDb {
+        db_path: Option<PathBuf>,
+    },
+    Play {
+        files: Vec<PathBuf>,
+        seconds: Option<f64>,
+    },
 }
 
 fn parse_args<I>(args: I) -> Result<CliCommand, String>
@@ -29,24 +38,63 @@ where
             }
             Ok(CliCommand::Status)
         }
-        "check-db" => {
-            let mut db_path: Option<PathBuf> = None;
-            while let Some(arg) = iter.next() {
-                if arg == "--db-path" {
-                    let Some(val) = iter.next() else {
-                        return Err("--db-path requires a file path argument".to_owned());
-                    };
-                    db_path = Some(PathBuf::from(val));
-                } else if arg == "-h" || arg == "--help" {
-                    return Ok(CliCommand::Help);
-                } else {
-                    return Err(format!("unexpected argument for 'check-db': {arg}"));
-                }
-            }
-            Ok(CliCommand::CheckDb { db_path })
-        }
+        "check-db" => parse_check_db(iter),
+        "play" => parse_play(iter),
         other => Err(format!("unknown command '{other}' (run with --help)")),
     }
+}
+
+fn parse_check_db<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut db_path: Option<PathBuf> = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--db-path" {
+            let Some(val) = iter.next() else {
+                return Err("--db-path requires a file path argument".to_owned());
+            };
+            db_path = Some(PathBuf::from(val));
+        } else if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        } else {
+            return Err(format!("unexpected argument for 'check-db': {arg}"));
+        }
+    }
+    Ok(CliCommand::CheckDb { db_path })
+}
+
+fn parse_play<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut files = Vec::new();
+    let mut seconds: Option<f64> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == "--seconds" {
+            let Some(raw) = iter.next() else {
+                return Err("--seconds requires a positive numeric duration".to_owned());
+            };
+            let parsed = raw
+                .parse::<f64>()
+                .map_err(|_| format!("invalid --seconds value '{raw}'"))?;
+            if !parsed.is_finite() || parsed <= 0.0 {
+                return Err("--seconds must be a finite positive number".to_owned());
+            }
+            seconds = Some(parsed);
+        } else if arg == "-h" || arg == "--help" {
+            return Ok(CliCommand::Help);
+        } else {
+            files.push(PathBuf::from(arg));
+        }
+    }
+
+    if files.is_empty() {
+        return Err("play requires at least one <FILE> path".to_owned());
+    }
+
+    Ok(CliCommand::Play { files, seconds })
 }
 
 #[must_use]
@@ -70,6 +118,35 @@ fn format_db_health_line(db: &DbHealth) -> String {
     )
 }
 
+#[must_use]
+fn format_domain_event(event: &DomainEvent) -> Option<String> {
+    match event {
+        DomainEvent::PlaybackStateChanged { state } => {
+            Some(format!("[event] PlaybackStateChanged({state:?})"))
+        }
+        DomainEvent::TrackChanged { track } => match track {
+            Some(t) => Some(format!(
+                "[event] TrackChanged(id={}, title={}, duration_ms={})",
+                t.id, t.title, t.duration_ms
+            )),
+            None => Some("[event] TrackChanged(none)".to_owned()),
+        },
+        DomainEvent::PlaybackPosition {
+            position_ms,
+            duration_ms,
+        } => Some(format!(
+            "[event] PlaybackPosition({position_ms}ms / {duration_ms}ms)"
+        )),
+        DomainEvent::ErrorOccurred { error } => Some(format!(
+            "[event] ErrorOccurred({}: {})",
+            error.code, error.message
+        )),
+        DomainEvent::QueueUpdated { .. }
+        | DomainEvent::LibraryScanProgress { .. }
+        | DomainEvent::LibraryUpdated { .. } => None,
+    }
+}
+
 fn verify_db(db_path: Option<&PathBuf>) -> Result<DbHealth, LibraryError> {
     let mut db = match db_path {
         Some(path) => LibraryDb::open(path)?,
@@ -79,14 +156,80 @@ fn verify_db(db_path: Option<&PathBuf>) -> Result<DbHealth, LibraryError> {
     db.db_health()
 }
 
+fn run_play_on_engine(
+    engine: &mut AudioEngine,
+    files: &[PathBuf],
+    seconds: Option<f64>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let events_rx = engine.subscribe_events();
+    let path_refs: Vec<&std::path::Path> = files.iter().map(PathBuf::as_path).collect();
+    engine
+        .play_local_files(&path_refs, 0)
+        .map_err(|err| format!("failed to start playback: {err}"))?;
+
+    let deadline = seconds.map(|secs| Instant::now() + Duration::from_secs_f64(secs));
+    let mut saw_playing = false;
+
+    loop {
+        if let Some(end_at) = deadline
+            && Instant::now() >= end_at
+        {
+            let _ = engine.stop();
+            let _ = writeln!(out, "[cli] playback limit reached; stopped cleanly");
+            break;
+        }
+
+        let wait_time = match deadline {
+            Some(end_at) => end_at
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50)),
+            None => Duration::from_millis(50),
+        };
+
+        match events_rx.recv_timeout(wait_time) {
+            Ok(event) => {
+                if let Some(line) = format_domain_event(&event) {
+                    let _ = writeln!(out, "{line}");
+                }
+                match event {
+                    DomainEvent::PlaybackStateChanged {
+                        state: PlaybackState::Playing,
+                    } => {
+                        saw_playing = true;
+                    }
+                    DomainEvent::PlaybackStateChanged {
+                        state: PlaybackState::Stopped,
+                    } if saw_playing => {
+                        break;
+                    }
+                    DomainEvent::ErrorOccurred { error } => {
+                        return Err(format!(
+                            "playback error [{}]: {}",
+                            error.code, error.message
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) if err.is_timeout() => {}
+            Err(_) => break,
+        }
+    }
+
+    engine.shutdown();
+    Ok(())
+}
+
 fn run<I>(args: I) -> Result<String, String>
 where
     I: IntoIterator<Item = String>,
 {
     match parse_args(args)? {
-        CliCommand::Help => {
-            Ok("Usage: twilit-cli [status | check-db [--db-path <PATH>]]".to_owned())
-        }
+        CliCommand::Help => Ok(
+            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
+                .to_owned(),
+        ),
         CliCommand::Status => {
             let core_health = HealthStatus::healthy();
             let db_health =
@@ -112,6 +255,13 @@ where
                 format_db_health_line(&db_health)
             ))
         }
+        CliCommand::Play { files, seconds } => {
+            let mut engine = AudioEngine::new_hardware()
+                .map_err(|err| format!("failed to initialize audio device: {err}"))?;
+            let mut stdout = std::io::stdout();
+            run_play_on_engine(&mut engine, &files, seconds, &mut stdout)?;
+            Ok(String::new())
+        }
     }
 }
 
@@ -119,7 +269,9 @@ fn main() -> ExitCode {
     let _ = twilit_core::init_tracing(Some("warn"));
     match run(std::env::args().skip(1)) {
         Ok(output) => {
-            println!("{output}");
+            if !output.is_empty() {
+                println!("{output}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -131,11 +283,42 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliCommand, parse_args, run, verify_db};
-    use std::path::PathBuf;
+    use super::{CliCommand, parse_args, run, run_play_on_engine, verify_db};
+    use std::f32::consts::TAU;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use twilit_audio::{AudioEngine, NullOutputMode, OutputSpec};
+
+    fn write_test_wav(path: &Path, sample_rate: u32, duration_ms: u64) {
+        let frames = ((u64::from(sample_rate) * duration_ms) / 1_000) as usize;
+        let data_bytes = frames * 4;
+        let mut f = File::create(path).expect("create test wav");
+        f.write_all(b"RIFF").expect("riff");
+        f.write_all(&(36_u32 + data_bytes as u32).to_le_bytes())
+            .expect("size");
+        f.write_all(b"WAVEfmt ").expect("fmt");
+        f.write_all(&16_u32.to_le_bytes()).expect("chunk");
+        f.write_all(&1_u16.to_le_bytes()).expect("pcm");
+        f.write_all(&2_u16.to_le_bytes()).expect("ch");
+        f.write_all(&sample_rate.to_le_bytes()).expect("rate");
+        f.write_all(&(sample_rate * 4).to_le_bytes()).expect("byte");
+        f.write_all(&4_u16.to_le_bytes()).expect("align");
+        f.write_all(&16_u16.to_le_bytes()).expect("bits");
+        f.write_all(b"data").expect("data");
+        f.write_all(&(data_bytes as u32).to_le_bytes())
+            .expect("len");
+        for i in 0..frames {
+            let s = ((TAU * 440.0 * (i as f32 / sample_rate as f32)).sin()
+                * 0.4
+                * f32::from(i16::MAX)) as i16;
+            f.write_all(&s.to_le_bytes()).expect("l");
+            f.write_all(&s.to_le_bytes()).expect("r");
+        }
+    }
 
     #[test]
-    fn parses_default_status_and_check_db_commands() {
+    fn parses_status_check_db_and_play_commands() {
         assert_eq!(parse_args([]).expect("empty args"), CliCommand::Status);
         assert_eq!(
             parse_args(["check-db".to_owned()]).expect("check-db"),
@@ -152,7 +335,30 @@ mod tests {
                 db_path: Some(PathBuf::from("/tmp/lib.db"))
             }
         );
-        assert!(parse_args(["check-db".to_owned(), "--db-path".to_owned()]).is_err());
+        assert_eq!(
+            parse_args([
+                "play".to_owned(),
+                "a.wav".to_owned(),
+                "b.wav".to_owned(),
+                "--seconds".to_owned(),
+                "1.5".to_owned(),
+            ])
+            .expect("play args"),
+            CliCommand::Play {
+                files: vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")],
+                seconds: Some(1.5),
+            }
+        );
+        assert!(parse_args(["play".to_owned()]).is_err());
+        assert!(
+            parse_args([
+                "play".to_owned(),
+                "a.wav".to_owned(),
+                "--seconds".to_owned(),
+                "0".to_owned()
+            ])
+            .is_err()
+        );
         assert!(parse_args(["unknown".to_owned()]).is_err());
     }
 
@@ -173,5 +379,31 @@ mod tests {
         assert_eq!(health.schema_version, 1);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
+    }
+
+    #[test]
+    fn cli_play_transitions_gaplessly_through_null_output() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let w1 = temp.path().join("one.wav");
+        let w2 = temp.path().join("two.wav");
+        write_test_wav(&w1, 44_100, 120);
+        write_test_wav(&w2, 48_000, 120);
+
+        let (mut engine, _tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+
+        let mut buf = Vec::new();
+        run_play_on_engine(&mut engine, &[w1, w2], Some(3.0), &mut buf)
+            .expect("play completes cleanly");
+        let output = String::from_utf8(buf).expect("utf8 output");
+        assert!(output.contains("TrackChanged(id=local:0:"));
+        assert!(output.contains("TrackChanged(id=local:1:"));
+        assert!(output.contains("PlaybackStateChanged(Stopped)"));
     }
 }
