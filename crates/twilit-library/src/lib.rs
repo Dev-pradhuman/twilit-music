@@ -859,4 +859,146 @@ mod tests {
         );
         assert!(db.list_smart_playlists().expect("empty").is_empty());
     }
+
+    #[test]
+    fn sequential_migrations_corrupt_scan_and_adversarial_fts_hardening() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Sequential file-backed SQLite upgrade 0001 -> 0002 -> 0003 -> 0004 preserving rows across all tables.
+        let step_db_path = temp.path().join("sequential.db");
+        {
+            let mut db = LibraryDb::open(&step_db_path).expect("open");
+            // Apply v1 raw first, insert track, playlist, and app_setting.
+            let conn = rusqlite::Connection::open(&step_db_path).expect("raw v1");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .expect("schema table");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("v1 sql");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '0001_initial', 100)",
+                [],
+            )
+            .expect("v1 version");
+            conn.execute(
+                "INSERT INTO artists (id, name, created_at_unix, updated_at_unix) VALUES ('ar1', '夜明け Artist', 100, 100)",
+                [],
+            )
+            .expect("artist");
+            conn.execute(
+                "INSERT INTO albums (id, title, artist_id, year, created_at_unix, updated_at_unix) VALUES ('al1', 'Midnight', 'ar1', 2026, 100, 100)",
+                [],
+            )
+            .expect("album");
+            conn.execute(
+                "INSERT INTO tracks (id, provider_id, external_id, album_id, artist_id, title, artist, album, duration_ms, file_path, file_size, format, added_at_unix, updated_at_unix)
+                 VALUES ('seq-1', 'local', '/seq.wav', 'al1', 'ar1', '夜明け Track 🎵', '夜明け Artist', 'Midnight', 5000, '/seq.wav', 1024, 'wav', 100, 100)",
+                [],
+            )
+            .expect("track");
+            conn.execute(
+                "INSERT INTO playlists (id, name, description, created_at_unix, updated_at_unix) VALUES ('pl1', 'Keep Mix', 'Preserved', 100, 100)",
+                [],
+            )
+            .expect("playlist");
+            conn.execute(
+                "INSERT INTO app_settings (key, value, updated_at_unix) VALUES ('lyrics.lrclib_enabled', 'false', 100)",
+                [],
+            )
+            .expect("setting");
+            drop(conn);
+
+            assert_eq!(db.migrate().expect("upgrade v1 -> v4"), 4);
+            assert_eq!(db.list_playlists().expect("playlists").len(), 1);
+            assert_eq!(
+                db.get_track(&TrackId("seq-1".to_owned()))
+                    .expect("track")
+                    .expect("exists")
+                    .title,
+                "夜明け Track 🎵"
+            );
+            assert!(!db.is_lrclib_enabled().expect("setting kept"));
+        }
+
+        // 2. Scan resilience against corrupt headers, zero-byte files, unknown extensions, Unicode & path separators.
+        let scan_dir = temp.path().join("dirty_music");
+        let cache_dir = temp.path().join("art_cache");
+        fs::create_dir_all(&scan_dir).expect("mkdir");
+        fs::write(scan_dir.join("zero.flac"), b"").expect("zero");
+        fs::write(scan_dir.join("bad.mp3"), b"BADHEADER_NOT_VALID_AUDIO").expect("corrupt mp3");
+        fs::write(scan_dir.join("readme.txt"), b"hello world").expect("txt");
+        let good_wav = scan_dir.join("cjk_track.wav");
+        write_synthetic_wav(&good_wav, 44_100, 120);
+
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("星空 Nocturne 🎶".to_owned());
+        tag.set_artist("水瀬 Synth".to_owned());
+        tag.set_album("100%_Album_Test".to_owned());
+        tag.set_genre("Ambient_100%".to_owned());
+        tag.save_to_path(&good_wav, WriteOptions::default())
+            .expect("save unicode tag");
+
+        let scan_db_path = temp.path().join("scan_hardened.db");
+        let mut sdb = LibraryDb::open(&scan_db_path).expect("open scan db");
+        sdb.migrate().expect("migrate");
+        sdb.add_library_root(&scan_dir).expect("add root");
+        let summary = scan_library(&mut sdb, &cache_dir, None).expect("scan dirty folder");
+        assert!(summary.scanned_files >= 1);
+        assert_eq!(summary.errors, 0);
+
+        // Windows backslash-style path normalization alongside POSIX slash track verification.
+        let mut win_track = sample_track(
+            "win-1",
+            "CrossPlatform",
+            "PathTester",
+            r"C:\Music\Artist\track_01.flac",
+        );
+        win_track.genre = Some("Electronic".to_owned());
+        sdb.upsert_track(&win_track).expect("upsert windows path");
+        assert!(
+            sdb.get_track_by_path(r"C:\Music\Artist\track_01.flac")
+                .expect("lookup windows path")
+                .is_some()
+        );
+
+        // 3. Adversarial FTS5 & SmartPlaylist fuzz queries must never return SQL/FTS syntax errors.
+        let adversarial_queries = [
+            "",
+            "   \t\n  ",
+            "\"unclosed",
+            "AND OR NOT * ( ) : ^",
+            "\0\u{0007}bad\"quote",
+            "'; DROP TABLE tracks; --",
+            "星空",
+            "🎶",
+            "Nocturne",
+        ];
+        for q in adversarial_queries {
+            assert!(
+                sdb.search_tracks_fts(q, 50).is_ok(),
+                "search_tracks_fts errored on {q:?}"
+            );
+            assert!(
+                sdb.search_albums_fts(q, 50).is_ok(),
+                "search_albums_fts errored on {q:?}"
+            );
+            assert!(
+                sdb.search_artists_fts(q, 50).is_ok(),
+                "search_artists_fts errored on {q:?}"
+            );
+        }
+        assert_eq!(sdb.search_tracks_fts("星空", 10).expect("cjk hit").len(), 1);
+        assert!(
+            sdb.evaluate_smart_playlist_spec(&SmartPlaylistSpec {
+                match_all: true,
+                rules: vec![SmartPlaylistRule::GenreContains("_100%".to_owned())],
+                sort_by: SmartPlaylistSort::TitleAsc,
+                limit: None,
+            })
+            .expect("escaped underscore & percent")
+            .iter()
+            .any(|t| t.title.contains("Nocturne"))
+        );
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use twilit_core::{
     AudioFormat, CanonicalTrack, CoreError, MusicProvider, ProviderCapabilities, ProviderId,
-    StreamSource, TrackId,
+    StreamSource, TrackId, redact_sensitive_url,
 };
 
 pub const DEFAULT_AUDIUS_BASE_URL: &str = "https://api.audius.co/v1";
@@ -152,7 +152,7 @@ impl AudiusProvider {
             .send()
             .map_err(|err| CoreError::Provider {
                 provider: "audius".to_owned(),
-                message: format!("trending request failed: {err}"),
+                message: redact_sensitive_url(&format!("trending request failed: {err}")),
             })?;
         if !resp.status().is_success() {
             return Err(CoreError::Provider {
@@ -247,7 +247,7 @@ impl MusicProvider for AudiusProvider {
             .send()
             .map_err(|err| CoreError::Provider {
                 provider: "audius".to_owned(),
-                message: format!("search request failed: {err}"),
+                message: redact_sensitive_url(&format!("search request failed: {err}")),
             })?;
         if !resp.status().is_success() {
             return Err(CoreError::Provider {
@@ -285,7 +285,7 @@ impl MusicProvider for AudiusProvider {
             .send()
             .map_err(|err| CoreError::Provider {
                 provider: "audius".to_owned(),
-                message: format!("track lookup failed: {err}"),
+                message: redact_sensitive_url(&format!("track lookup failed: {err}")),
             })?;
         if resp.status().as_u16() == 404 {
             return Ok(None);

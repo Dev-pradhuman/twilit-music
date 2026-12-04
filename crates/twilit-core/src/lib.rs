@@ -16,7 +16,7 @@ pub use dsp::{
     AudioDspSettings, EQ_BAND_COUNT, EQ_CENTER_FREQS_HZ, EQ_MAX_DB, EQ_MIN_DB, EqPreset,
     EqSettings, MAX_CROSSFADE_MS, ReplayGainInfo, ReplayGainMode,
 };
-pub use error::{AppError, CoreError};
+pub use error::{AppError, CoreError, redact_sensitive_url};
 pub use event::DomainEvent;
 pub use id::{AlbumId, ArtistId, PlaylistId, ProviderId, TrackId};
 pub use logging::init_tracing;
@@ -92,6 +92,34 @@ mod tests {
         let json = serde_json::to_string(&dto).expect("serialize AppError");
         assert!(json.contains("\"code\":\"NOT_FOUND\""));
         assert!(json.contains("\"recoverable\":true"));
+    }
+
+    #[test]
+    fn redact_sensitive_url_strips_tokens_salts_and_passwords() {
+        let wrapped = "error sending request for url (https://music.example.com/rest/stream.view?u=alice&t=secret_md5_token&s=saltsalt&p=rawpass&password=pw2&token=tok_val_999&api_key=key123&id=trk-1): tcp reset";
+        let scrubbed = redact_sensitive_url(wrapped);
+        assert!(scrubbed.contains("u=alice"));
+        assert!(scrubbed.contains("id=trk-1"));
+        assert!(scrubbed.contains("t=[REDACTED]"));
+        assert!(scrubbed.contains("s=[REDACTED]"));
+        assert!(scrubbed.contains("p=[REDACTED]"));
+        assert!(scrubbed.contains("password=[REDACTED]"));
+        assert!(scrubbed.contains("token=[REDACTED]"));
+        assert!(scrubbed.contains("api_key=[REDACTED]"));
+        for secret in [
+            "secret_md5_token",
+            "saltsalt",
+            "rawpass",
+            "pw2",
+            "tok_val_999",
+            "key123",
+        ] {
+            assert!(!scrubbed.contains(secret), "secret leaked: {secret}");
+        }
+
+        let app_err = AppError::new("PROVIDER_ERROR", wrapped, true);
+        assert!(!app_err.message.contains("secret_md5_token"));
+        assert!(!app_err.message.contains("saltsalt"));
     }
 
     #[test]

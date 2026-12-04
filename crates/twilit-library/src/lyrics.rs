@@ -10,7 +10,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use twilit_core::{CanonicalTrack, LyricLine, ProviderId, TrackId, TrackLyrics};
+use twilit_core::{
+    CanonicalTrack, LyricLine, ProviderId, TrackId, TrackLyrics, redact_sensitive_url,
+};
 
 /// Default public LRCLIB lookup endpoint (used ONLY when `lrclib_enabled = true`).
 pub const DEFAULT_LRCLIB_API_URL: &str = "https://lrclib.net/api/get";
@@ -340,7 +342,11 @@ fn fetch_lrclib_raw(
         .get(endpoint_url)
         .query(&params_vec)
         .send()
-        .map_err(|err| LibraryError::InvalidInput(format!("LRCLIB request failed: {err}")))?;
+        .map_err(|err| {
+            LibraryError::InvalidInput(redact_sensitive_url(&format!(
+                "LRCLIB request failed: {err}"
+            )))
+        })?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
@@ -353,7 +359,9 @@ fn fetch_lrclib_raw(
     }
 
     let dto: LrclibResponse = resp.json().map_err(|err| {
-        LibraryError::InvalidInput(format!("invalid LRCLIB JSON response: {err}"))
+        LibraryError::InvalidInput(redact_sensitive_url(&format!(
+            "invalid LRCLIB JSON response: {err}"
+        )))
     })?;
 
     if dto.instrumental {

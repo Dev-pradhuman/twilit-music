@@ -1,3 +1,5 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type {
   AudioDspSettings,
@@ -6,8 +8,10 @@ import type {
   LyricLine,
   ProviderStatus,
 } from "../bindings";
+import { ErrorBoundary, ErrorFallback } from "../components/ErrorBoundary";
 import {
   formatDurationMs,
+  formatIpcError,
   formatTotalDuration,
   isEditableTarget,
   nextRepeatMode,
@@ -246,5 +250,80 @@ describe("Formatting and keyboard guards", () => {
     expect(
       isEditableTarget({ tagName: "DIV", isContentEditable: true } as unknown as EventTarget),
     ).toBe(true);
+  });
+
+  it("handles non-finite edge durations, search spacing, and IPC error strings cleanly", () => {
+    expect(formatDurationMs(Number.NaN)).toBe("0:00");
+    expect(formatDurationMs(Number.POSITIVE_INFINITY)).toBe("0:00");
+    expect(formatTotalDuration(12_000)).toBe("12 sec");
+    expect(formatTotalDuration(120 * 60_000)).toBe("2 hr");
+    expect(formatTotalDuration(Number.NaN)).toBe("0 min");
+    expect(normalizeSearchQuery("\t\n  echo\u0020\u0020\"nebula\"\n")).toBe(
+      'echo "nebula"',
+    );
+    expect(
+      formatIpcError({
+        code: "IO_ERROR",
+        message: "file missing",
+        recoverable: true,
+      }),
+    ).toBe("[IO_ERROR] file missing");
+    expect(formatIpcError(new Error("boom"))).toBe("boom");
+  });
+});
+
+describe("ErrorBoundary and reducer error recovery", () => {
+  it("captures UI exceptions cleanly and renders recovery UI with Reload Interface", () => {
+    const captured = ErrorBoundary.getDerivedStateFromError(
+      new Error("Virtual list overflow"),
+    );
+    expect(captured.hasError).toBe(true);
+    expect(captured.errorMessage).toBe("Virtual list overflow");
+
+    const emptyErr = ErrorBoundary.getDerivedStateFromError("");
+    expect(emptyErr.hasError).toBe(true);
+    expect(emptyErr.errorMessage).toBe("Unexpected UI exception");
+
+    const html = renderToStaticMarkup(
+      createElement(ErrorFallback, {
+        message: captured.errorMessage,
+        onReload: () => {},
+      }),
+    );
+    expect(html).toContain("Interface encountered an unexpected error");
+    expect(html).toContain("Virtual list overflow");
+    expect(html).toContain("Reload Interface");
+  });
+
+  it("recovers reducer audio availability and clears toast after ErrorOccurred", () => {
+    let state = createInitialUiState();
+    state = twilitUiReducer(state, {
+      type: "setAudioAvailable",
+      available: false,
+    });
+    expect(state.audioAvailable).toBe(false);
+
+    state = applyDomainEvent(state, {
+      type: "errorOccurred",
+      payload: {
+        error: {
+          code: "AUDIO_DECODE_ERROR",
+          message: "corrupt track skipped",
+          recoverable: true,
+        },
+      },
+    });
+    expect(state.toast?.tone).toBe("error");
+    expect(state.toast?.text).toBe("[AUDIO_DECODE_ERROR] corrupt track skipped");
+
+    state = twilitUiReducer(state, { type: "clearToast" });
+    expect(state.toast).toBeNull();
+
+    state = applyDomainEvent(state, {
+      type: "playbackStateChanged",
+      payload: { state: "playing" },
+    });
+    expect(state.audioAvailable).toBe(true);
+    expect(state.snapshot.state).toBe("playing");
   });
 });

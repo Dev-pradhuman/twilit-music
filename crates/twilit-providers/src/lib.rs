@@ -437,4 +437,66 @@ mod tests {
         stop.store(true, Ordering::Release);
         let _ = server.join();
     }
+
+    #[test]
+    fn subsonic_errors_redact_salted_tokens_salts_and_passwords() {
+        use std::net::TcpListener;
+        use twilit_core::AppError;
+
+        // Grab an ephemeral unused loopback port so reqwest immediately fails connecting with URL details.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            l.local_addr().expect("addr").port()
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut db = LibraryDb::open_in_memory().expect("open memory db");
+        db.migrate().expect("migrate");
+        let db_arc = Arc::new(Mutex::new(db));
+        let registry = ProviderRegistry::new(
+            db_arc,
+            Arc::new(MemorySecretStore::new()),
+            temp.path().to_path_buf(),
+        )
+        .expect("registry");
+
+        let super_secret = "ultra-secret-passphrase-987";
+        registry
+            .configure_subsonic(&SubsonicConfigInput {
+                server_url: format!("http://127.0.0.1:{closed_port}"),
+                username: "alice".to_owned(),
+                password: super_secret.to_owned(),
+            })
+            .expect("configure subsonic");
+
+        let status = registry
+            .test_connection(&ProviderId("subsonic".to_owned()))
+            .expect("test connection handles connection failure cleanly");
+        assert!(!status.connected);
+        let err_msg = status.last_error.expect("last_error populated");
+        assert!(!err_msg.contains(super_secret));
+        if err_msg.contains("t=") {
+            assert!(err_msg.contains("t=[REDACTED]"));
+        }
+        if err_msg.contains("s=") {
+            assert!(err_msg.contains("s=[REDACTED]"));
+        }
+
+        let ping_err = registry
+            .search_tracks(&ProviderId("subsonic".to_owned()), "song", 5)
+            .expect_err("closed port errors");
+        let core_msg = ping_err.to_string();
+        assert!(!core_msg.contains(super_secret));
+        if core_msg.contains("t=") {
+            assert!(core_msg.contains("t=[REDACTED]"));
+        }
+        if core_msg.contains("s=") {
+            assert!(core_msg.contains("s=[REDACTED]"));
+        }
+        let app_err = AppError::from(&ping_err);
+        assert!(!app_err.message.contains(super_secret));
+        if app_err.message.contains("t=") {
+            assert!(app_err.message.contains("t=[REDACTED]"));
+        }
+    }
 }

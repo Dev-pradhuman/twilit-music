@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use twilit_core::{
     AppError, AudioDspSettings, AudioFormat, CanonicalTrack, DomainEvent, LocalFileStreamResolver,
     MAX_CROSSFADE_MS, PlaybackSnapshot, PlaybackState, ProviderId, QueueItem, RepeatMode,
-    StreamResolver, TrackId,
+    StreamResolver, TrackId, redact_sensitive_url,
 };
 
 /// 131,072 tagged sample slots (~1 MB; ~1.36s at 48kHz stereo).
@@ -1006,33 +1006,43 @@ impl AudioWorker {
     }
 
     fn take_or_open_next_decoder(&mut self, cur_pos: usize) -> Option<ActiveDecoder> {
-        let next_pos = self.queue.peek_next_index(cur_pos, false)?;
-        if let Some(prefetched) = self.prefetched_next.take()
-            && prefetched.queue_pos == next_pos
-        {
-            return Some(prefetched);
+        let queue_len = self.queue.len();
+        if queue_len == 0 {
+            return None;
         }
-        let next_item = self.queue.get_at(next_pos)?.clone();
-        match open_active_decoder(
-            next_pos,
-            &next_item,
-            self.out_spec,
-            self.resolver.as_ref(),
-            &self.stream_cache,
-        ) {
-            Ok(mut dec) => {
-                if let Err(err) = fill_pending_packet(&mut dec, self.dsp_settings.replay_gain) {
+        let mut search_pos = cur_pos;
+        for _ in 0..queue_len {
+            let next_pos = self.queue.peek_next_index(search_pos, false)?;
+            if let Some(prefetched) = self.prefetched_next.take()
+                && prefetched.queue_pos == next_pos
+            {
+                return Some(prefetched);
+            }
+            let next_item = self.queue.get_at(next_pos)?.clone();
+            match open_active_decoder(
+                next_pos,
+                &next_item,
+                self.out_spec,
+                self.resolver.as_ref(),
+                &self.stream_cache,
+            ) {
+                Ok(mut dec) => {
+                    if let Err(err) = fill_pending_packet(&mut dec, self.dsp_settings.replay_gain) {
+                        self.emit_error(&err);
+                    } else {
+                        return Some(dec);
+                    }
+                }
+                Err(err) => {
                     self.emit_error(&err);
-                    None
-                } else {
-                    Some(dec)
                 }
             }
-            Err(err) => {
-                self.emit_error(&err);
-                None
+            if next_pos == search_pos || next_pos == cur_pos {
+                return None;
             }
+            search_pos = next_pos;
         }
+        None
     }
 
     fn pull_incoming_frames(&mut self, frames: usize, channels: usize) -> bool {
@@ -1504,7 +1514,8 @@ impl AudioWorker {
     }
 
     fn emit_error(&self, err: &AudioError) {
-        tracing::warn!(error = %err, "twilit-audio worker error");
+        let redacted = redact_sensitive_url(&err.to_string());
+        tracing::warn!(error = %redacted, "twilit-audio worker error");
         self.emit(DomainEvent::ErrorOccurred {
             error: AppError::from(err),
         });

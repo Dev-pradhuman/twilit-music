@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use twilit_core::{
     CanonicalTrack, CoreError, MusicProvider, ProviderId, ProviderKind, ProviderStatus, QueueItem,
-    StreamResolver, StreamSource, SubsonicConfigInput,
+    StreamResolver, StreamSource, SubsonicConfigInput, redact_sensitive_url,
 };
 use twilit_library::{LibraryDb, LibraryError, ProviderConfigRecord};
 
@@ -264,7 +264,11 @@ impl ProviderRegistry {
                 };
                 match res {
                     Ok(()) => self.record_health("audius", true, None)?,
-                    Err(err) => self.record_health("audius", false, Some(err.to_string()))?,
+                    Err(err) => self.record_health(
+                        "audius",
+                        false,
+                        Some(redact_sensitive_url(&err.to_string())),
+                    )?,
                 }
                 self.status_for("audius")
             }
@@ -277,7 +281,11 @@ impl ProviderRegistry {
                 };
                 match res {
                     Ok(()) => self.record_health("subsonic", true, None)?,
-                    Err(err) => self.record_health("subsonic", false, Some(err.to_string()))?,
+                    Err(err) => self.record_health(
+                        "subsonic",
+                        false,
+                        Some(redact_sensitive_url(&err.to_string())),
+                    )?,
                 }
                 self.status_for("subsonic")
             }

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use twilit_core::{
     AudioFormat, CanonicalTrack, CoreError, MusicProvider, ProviderCapabilities, ProviderId,
-    StreamSource, TrackId,
+    StreamSource, TrackId, redact_sensitive_url,
 };
 
 pub const SUBSONIC_SECRET_SERVICE: &str = "io.github.twilitmusic.desktop";
@@ -316,7 +316,7 @@ impl SubsonicProvider {
             .send()
             .map_err(|err| CoreError::Provider {
                 provider: "subsonic".to_owned(),
-                message: format!("{endpoint_name} request failed: {err}"),
+                message: redact_sensitive_url(&format!("{endpoint_name} request failed: {err}")),
             })?;
         if !resp.status().is_success() {
             return Err(CoreError::Provider {
@@ -326,7 +326,7 @@ impl SubsonicProvider {
         }
         let envelope: SubsonicEnvelope = resp.json().map_err(|err| CoreError::Provider {
             provider: "subsonic".to_owned(),
-            message: format!("invalid OpenSubsonic JSON response: {err}"),
+            message: redact_sensitive_url(&format!("invalid OpenSubsonic JSON response: {err}")),
         })?;
         let body = envelope.subsonic_response;
         if body.status != "ok" {

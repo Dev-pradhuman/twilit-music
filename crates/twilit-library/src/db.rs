@@ -1407,7 +1407,7 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
                 .filter(|ch| *ch != '"' && !ch.is_control())
                 .collect();
             let trimmed = cleaned.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_punctuation()) {
                 None
             } else {
                 Some(format!("\"{trimmed}\"*"))

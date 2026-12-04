@@ -6,6 +6,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
+use twilit_core::redact_sensitive_url;
 use twilit_library::cache_artwork_thumbnail;
 
 const MAX_ARTWORK_BYTES: usize = 10 * 1024 * 1024;
@@ -46,11 +47,14 @@ impl ArtworkProxy {
         let response = match client.get(fetch_url).send() {
             Ok(resp) if resp.status().is_success() => resp,
             Ok(resp) => {
-                tracing::debug!(status = %resp.status(), url = fetch_url, "remote artwork fetch non-2xx");
+                let safe_url = redact_sensitive_url(fetch_url);
+                tracing::debug!(status = %resp.status(), url = %safe_url, "remote artwork fetch non-2xx");
                 return None;
             }
             Err(err) => {
-                tracing::debug!(error = %err, url = fetch_url, "remote artwork fetch failed");
+                let safe_url = redact_sensitive_url(fetch_url);
+                let safe_err = redact_sensitive_url(&err.to_string());
+                tracing::debug!(error = %safe_err, url = %safe_url, "remote artwork fetch failed");
                 return None;
             }
         };

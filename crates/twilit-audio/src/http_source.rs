@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use symphonia::core::io::MediaSource;
+use twilit_core::redact_sensitive_url;
 
 const STREAM_CHUNK_SIZE: usize = 32 * 1024;
 const FORWARD_WAIT_THRESHOLD: u64 = 256 * 1024;
@@ -70,9 +71,9 @@ impl HttpMediaSource {
         cache_key: Option<&str>,
     ) -> Result<Self, AudioError> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(AudioError::InvalidInput(format!(
+            return Err(AudioError::InvalidInput(redact_sensitive_url(&format!(
                 "invalid HTTP stream URL scheme: {url}"
-            )));
+            ))));
         }
 
         let resolved_key = cache_key.map_or_else(
@@ -104,9 +105,11 @@ impl HttpMediaSource {
             req = req.header(name.as_str(), val.as_str());
         }
 
-        let response = req
-            .send()
-            .map_err(|err| AudioError::Decode(format!("HTTP stream request failed: {err}")))?;
+        let response = req.send().map_err(|err| {
+            AudioError::Decode(redact_sensitive_url(&format!(
+                "HTTP stream request failed: {err}"
+            )))
+        })?;
 
         if !response.status().is_success() {
             return Err(AudioError::Decode(format!(
@@ -230,7 +233,10 @@ fn run_http_download(
                 }
             }
             Err(err) => {
-                mark_download_error(&shared, format!("HTTP stream read failed: {err}"));
+                mark_download_error(
+                    &shared,
+                    redact_sensitive_url(&format!("HTTP stream read failed: {err}")),
+                );
                 break;
             }
         }
@@ -407,9 +413,11 @@ impl ProgressiveSource {
             req = req.header(name.as_str(), val.as_str());
         }
 
-        let mut resp = req
-            .send()
-            .map_err(|err| io::Error::other(format!("HTTP Range request failed: {err}")))?;
+        let mut resp = req.send().map_err(|err| {
+            io::Error::other(redact_sensitive_url(&format!(
+                "HTTP Range request failed: {err}"
+            )))
+        })?;
 
         if !resp.status().is_success() {
             return Err(io::Error::other(format!(

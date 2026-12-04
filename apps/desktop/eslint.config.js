@@ -23,6 +23,8 @@ export default tseslint.config(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // React Compiler is not configured in Vite; @tanstack/react-virtual's useVirtualizer() is intentional.
+      "react-hooks/incompatible-library": "off",
       "react-refresh/only-export-components": [
         "warn",
         { allowConstantExport: true },

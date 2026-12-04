@@ -1,14 +1,18 @@
 //! Headless verification CLI for `twilit-music`.
 
+use std::f32::consts::TAU;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use twilit_audio::AudioEngine;
-use twilit_core::{AppPaths, DomainEvent, HealthStatus, PlaybackState};
+use twilit_audio::{AudioEngine, EqFilterBank, PeakLimiter};
+use twilit_core::{AppPaths, DomainEvent, EqPreset, EqSettings, HealthStatus, PlaybackState};
 use twilit_library::{DbHealth, LibraryDb, LibraryError, scan_library};
 use twilit_providers::{MemorySecretStore, ProviderRegistry};
+
+const DEFAULT_BENCH_TRACKS: usize = 500;
 
 #[derive(Debug, PartialEq)]
 enum CliCommand {
@@ -19,6 +23,9 @@ enum CliCommand {
     },
     Providers {
         db_path: Option<PathBuf>,
+    },
+    Bench {
+        tracks: usize,
     },
     Play {
         files: Vec<PathBuf>,
@@ -53,10 +60,37 @@ where
         }
         "providers" => parse_db_flag_command("providers", iter)
             .map(|db_path| CliCommand::Providers { db_path }),
+        "bench" => parse_bench(iter),
         "play" => parse_play(iter),
         "scan" => parse_scan(iter),
         other => Err(format!("unknown command '{other}' (run with --help)")),
     }
+}
+
+fn parse_bench<I>(mut iter: I) -> Result<CliCommand, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut tracks = DEFAULT_BENCH_TRACKS;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--tracks" => {
+                let Some(raw) = iter.next() else {
+                    return Err("--tracks requires a positive integer count".to_owned());
+                };
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --tracks value '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--tracks must be greater than 0".to_owned());
+                }
+                tracks = parsed;
+            }
+            other => return Err(format!("unexpected argument for 'bench': {other}")),
+        }
+    }
+    Ok(CliCommand::Bench { tracks })
 }
 
 fn parse_db_flag_command<I>(cmd: &str, mut iter: I) -> Result<Option<PathBuf>, String>
@@ -213,6 +247,162 @@ fn verify_db(db_path: Option<&PathBuf>) -> Result<DbHealth, LibraryError> {
     };
     let _version = db.migrate()?;
     db.db_health()
+}
+
+fn write_synthetic_wav(path: &Path, sample_rate: u32, duration_ms: u64) -> Result<(), String> {
+    let frames = ((u64::from(sample_rate) * duration_ms) / 1_000) as usize;
+    let data_bytes = frames * 4;
+    let riff_size = u32::try_from(36 + data_bytes)
+        .map_err(|_| "synthetic WAV size exceeds 32-bit RIFF limit".to_owned())?;
+    let data_u32 =
+        u32::try_from(data_bytes).map_err(|_| "synthetic WAV data size exceeds u32".to_owned())?;
+
+    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.write_all(b"RIFF")
+        .and_then(|()| f.write_all(&riff_size.to_le_bytes()))
+        .and_then(|()| f.write_all(b"WAVEfmt "))
+        .and_then(|()| f.write_all(&16_u32.to_le_bytes()))
+        .and_then(|()| f.write_all(&1_u16.to_le_bytes()))
+        .and_then(|()| f.write_all(&2_u16.to_le_bytes()))
+        .and_then(|()| f.write_all(&sample_rate.to_le_bytes()))
+        .and_then(|()| f.write_all(&(sample_rate * 4).to_le_bytes()))
+        .and_then(|()| f.write_all(&4_u16.to_le_bytes()))
+        .and_then(|()| f.write_all(&16_u16.to_le_bytes()))
+        .and_then(|()| f.write_all(b"data"))
+        .and_then(|()| f.write_all(&data_u32.to_le_bytes()))
+        .map_err(|e| format!("write WAV header: {e}"))?;
+
+    for i in 0..frames {
+        let s = ((TAU * 440.0 * (i as f32 / sample_rate as f32)).sin() * 0.35 * f32::from(i16::MAX))
+            as i16;
+        let bytes = s.to_le_bytes();
+        f.write_all(&bytes)
+            .and_then(|()| f.write_all(&bytes))
+            .map_err(|e| format!("write WAV samples: {e}"))?;
+    }
+    Ok(())
+}
+
+fn run_bench_command(track_count: usize) -> Result<String, String> {
+    let temp = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+    let music_dir = temp.path().join("music");
+    let cache_dir = temp.path().join("artwork");
+    let db_path = temp.path().join("bench.db");
+    fs::create_dir_all(&music_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+
+    let tags = ["horizon", "nebula", "aurora", "pulse", "velvet"];
+    for idx in 0..track_count {
+        let album_dir = music_dir.join(format!("album_{}", idx % 10));
+        if idx < 10 {
+            fs::create_dir_all(&album_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+        let word = tags.get(idx % tags.len()).copied().unwrap_or("horizon");
+        let wav_path = album_dir.join(format!("track_{idx:04}_{word}.wav"));
+        write_synthetic_wav(&wav_path, 44_100, 40)?;
+    }
+
+    let mut db = LibraryDb::open(&db_path).map_err(|e| format!("open bench db failed: {e}"))?;
+    db.migrate().map_err(|e| format!("migrate failed: {e}"))?;
+    db.add_library_root(&music_dir)
+        .map_err(|e| format!("add root failed: {e}"))?;
+
+    // 1. Cold scan + SQLite WAL/FTS5 indexing.
+    let cold_started = Instant::now();
+    let cold =
+        scan_library(&mut db, &cache_dir, None).map_err(|e| format!("cold scan failed: {e}"))?;
+    let cold_secs = cold_started.elapsed().as_secs_f64().max(1e-6);
+    if usize::try_from(cold.added).unwrap_or(0) != track_count {
+        return Err(format!(
+            "cold scan expected {track_count} added tracks, got {}",
+            cold.added
+        ));
+    }
+    let cold_throughput = (track_count as f64) / cold_secs;
+
+    // 2. Incremental no-op rescan fast-path verification.
+    let noop_started = Instant::now();
+    let noop =
+        scan_library(&mut db, &cache_dir, None).map_err(|e| format!("noop rescan failed: {e}"))?;
+    let noop_ms = noop_started.elapsed().as_secs_f64() * 1_000.0;
+    if noop.added != 0
+        || noop.updated != 0
+        || usize::try_from(noop.unchanged).unwrap_or(0) != track_count
+    {
+        return Err(format!(
+            "unexpected incremental rescan counts: added={}, updated={}, unchanged={}",
+            noop.added, noop.updated, noop.unchanged
+        ));
+    }
+
+    // 3. Parameterized FTS5 search latency p50 / p99.
+    let queries = ["track_00", "horizon", "nebula", "aurora", "pulse"];
+    let mut query_latencies_ms = Vec::with_capacity(100);
+    for idx in 0..100 {
+        let q = queries
+            .get(idx % queries.len())
+            .copied()
+            .unwrap_or("horizon");
+        let q_started = Instant::now();
+        let hits = db
+            .search_tracks_fts(q, 50)
+            .map_err(|e| format!("fts search failed: {e}"))?;
+        std::hint::black_box(hits.len());
+        query_latencies_ms.push(q_started.elapsed().as_secs_f64() * 1_000.0);
+    }
+    query_latencies_ms.sort_by(f64::total_cmp);
+    let p50_ms = query_latencies_ms.get(49).copied().unwrap_or(0.0);
+    let p99_ms = query_latencies_ms.get(98).copied().unwrap_or(0.0);
+    if p99_ms >= 20.0 {
+        return Err(format!("FTS5 p99 latency {p99_ms:.3}ms exceeded 20ms gate"));
+    }
+
+    // 4. EqFilterBank (all 10 bands active) + PeakLimiter throughput.
+    let sample_rate = 48_000_u32;
+    let channels = 2_usize;
+    let chunk_frames = 48_000_usize; // 1.0s per pass
+    let passes = 20_usize; // 20.0s total stereo f32 PCM
+    let audio_seconds = passes as f64;
+    let mut dsp_buf = Vec::with_capacity(chunk_frames * channels);
+    for frame in 0..chunk_frames {
+        let t = (frame as f32) / (sample_rate as f32);
+        let sample = ((TAU * 440.0 * t).sin() + (TAU * 2_000.0 * t).cos()) * 0.25;
+        dsp_buf.push(sample);
+        dsp_buf.push(-sample);
+    }
+
+    let mut eq = EqFilterBank::new(sample_rate);
+    // Use non-zero gain across every single band so all 10 biquads execute on every sample.
+    let active_eq = EqSettings {
+        enabled: true,
+        preamp_db: -2.0,
+        bands_db: [3.5, 2.5, 1.5, 0.5, -0.5, 1.0, 1.5, 2.0, 2.5, 3.0],
+    };
+    let preset_sanity = EqSettings::preset(EqPreset::BassBoost);
+    assert!(preset_sanity.enabled);
+    eq.update_settings(&active_eq);
+    let mut limiter = PeakLimiter::new(sample_rate);
+
+    let dsp_started = Instant::now();
+    for _ in 0..passes {
+        eq.process_interleaved(&mut dsp_buf, channels);
+        limiter.process_interleaved(&mut dsp_buf, channels);
+    }
+    std::hint::black_box(&dsp_buf);
+    let dsp_secs = dsp_started.elapsed().as_secs_f64().max(1e-9);
+    let dsp_realtime_factor = audio_seconds / dsp_secs;
+    if dsp_realtime_factor <= 10.0 {
+        return Err(format!(
+            "DSP throughput {dsp_realtime_factor:.1}x failed >10x real-time headroom gate"
+        ));
+    }
+
+    Ok(format!(
+        "bench tracks={track_count}:\n  cold_scan={:.1}ms ({cold_throughput:.1} files/s, added={})\n  noop_rescan={noop_ms:.2}ms (unchanged={})\n  fts5_latency p50={p50_ms:.3}ms p99={p99_ms:.3}ms (<20ms ok)\n  dsp_10band_eq+limiter={:.2}ms for {audio_seconds:.0}s stereo@48kHz ({dsp_realtime_factor:.1}x real-time, >>10x ok)",
+        cold_secs * 1_000.0,
+        cold.added,
+        noop.unchanged,
+        dsp_secs * 1_000.0
+    ))
 }
 
 fn run_providers_command(db_path: Option<&Path>) -> Result<String, String> {
@@ -389,7 +579,7 @@ where
 {
     match parse_args(args)? {
         CliCommand::Help => Ok(
-            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli providers [--db-path <PATH>]\n  twilit-cli scan <DIR> [--query <TEXT>] [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
+            "Usage:\n  twilit-cli [status]\n  twilit-cli check-db [--db-path <PATH>]\n  twilit-cli providers [--db-path <PATH>]\n  twilit-cli bench [--tracks <N>]\n  twilit-cli scan <DIR> [--query <TEXT>] [--db-path <PATH>]\n  twilit-cli play <FILE>... [--seconds <N>]"
                 .to_owned(),
         ),
         CliCommand::Status => {
@@ -418,6 +608,7 @@ where
             ))
         }
         CliCommand::Providers { db_path } => run_providers_command(db_path.as_deref()),
+        CliCommand::Bench { tracks } => run_bench_command(tracks),
         CliCommand::Scan {
             dir,
             query,
@@ -451,38 +642,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{CliCommand, parse_args, run, run_play_on_engine, run_scan_command, verify_db};
-    use std::f32::consts::TAU;
-    use std::fs::File;
-    use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use super::{
+        CliCommand, parse_args, run, run_bench_command, run_play_on_engine, run_scan_command,
+        verify_db,
+    };
+    use std::path::PathBuf;
     use twilit_audio::{AudioEngine, NullOutputMode, OutputSpec};
 
-    fn write_test_wav(path: &Path, sample_rate: u32, duration_ms: u64) {
-        let frames = ((u64::from(sample_rate) * duration_ms) / 1_000) as usize;
-        let data_bytes = frames * 4;
-        let mut f = File::create(path).expect("create test wav");
-        f.write_all(b"RIFF").expect("riff");
-        f.write_all(&(36_u32 + data_bytes as u32).to_le_bytes())
-            .expect("size");
-        f.write_all(b"WAVEfmt ").expect("fmt");
-        f.write_all(&16_u32.to_le_bytes()).expect("chunk");
-        f.write_all(&1_u16.to_le_bytes()).expect("pcm");
-        f.write_all(&2_u16.to_le_bytes()).expect("ch");
-        f.write_all(&sample_rate.to_le_bytes()).expect("rate");
-        f.write_all(&(sample_rate * 4).to_le_bytes()).expect("byte");
-        f.write_all(&4_u16.to_le_bytes()).expect("align");
-        f.write_all(&16_u16.to_le_bytes()).expect("bits");
-        f.write_all(b"data").expect("data");
-        f.write_all(&(data_bytes as u32).to_le_bytes())
-            .expect("len");
-        for i in 0..frames {
-            let s = ((TAU * 440.0 * (i as f32 / sample_rate as f32)).sin()
-                * 0.4
-                * f32::from(i16::MAX)) as i16;
-            f.write_all(&s.to_le_bytes()).expect("l");
-            f.write_all(&s.to_le_bytes()).expect("r");
-        }
+    fn write_test_wav(path: &std::path::Path, sample_rate: u32, duration_ms: u64) {
+        super::write_synthetic_wav(path, sample_rate, duration_ms).expect("write test wav");
     }
 
     #[test]
@@ -526,6 +694,16 @@ mod tests {
             parse_args(["providers".to_owned()]).expect("providers"),
             CliCommand::Providers { db_path: None }
         );
+        assert_eq!(
+            parse_args(["bench".to_owned()]).expect("bench default"),
+            CliCommand::Bench { tracks: 500 }
+        );
+        assert_eq!(
+            parse_args(["bench".to_owned(), "--tracks".to_owned(), "25".to_owned()])
+                .expect("bench custom"),
+            CliCommand::Bench { tracks: 25 }
+        );
+        assert!(parse_args(["bench".to_owned(), "--tracks".to_owned(), "0".to_owned()]).is_err());
         assert!(parse_args(["scan".to_owned()]).is_err());
         assert!(parse_args(["play".to_owned()]).is_err());
         assert!(parse_args(["unknown".to_owned()]).is_err());
@@ -593,5 +771,15 @@ mod tests {
         assert!(output.contains("TrackChanged(id=local:0:"));
         assert!(output.contains("TrackChanged(id=local:1:"));
         assert!(output.contains("PlaybackStateChanged(Stopped)"));
+    }
+
+    #[test]
+    fn cli_bench_suite_meets_fts5_and_dsp_targets() {
+        let report = run_bench_command(30).expect("bench 30 tracks succeeds");
+        assert!(report.contains("bench tracks=30:"));
+        assert!(report.contains("added=30"));
+        assert!(report.contains("unchanged=30"));
+        assert!(report.contains("<20ms ok"));
+        assert!(report.contains(">>10x ok"));
     }
 }

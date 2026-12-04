@@ -707,4 +707,126 @@ mod tests {
         assert!(captured.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         engine.shutdown();
     }
+
+    #[test]
+    fn corrupt_and_missing_media_fail_cleanly_without_panics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let empty_wav = dir.path().join("empty.wav");
+        let corrupt_mp3 = dir.path().join("corrupt.mp3");
+        let unknown_ext = dir.path().join("notes.xyz");
+        let missing = dir.path().join("does_not_exist.flac");
+        std::fs::write(&empty_wav, b"").expect("empty");
+        std::fs::write(&corrupt_mp3, b"NOT_AN_AUDIO_HEADER_GARBAGE_BYTES").expect("corrupt");
+        std::fs::write(&unknown_ext, b"random binary bytes").expect("unknown ext");
+
+        assert!(SymphoniaDecoder::open(&StreamSource::LocalFile(empty_wav.clone())).is_err());
+        assert!(SymphoniaDecoder::open(&StreamSource::LocalFile(corrupt_mp3.clone())).is_err());
+        assert!(SymphoniaDecoder::open(&StreamSource::LocalFile(unknown_ext)).is_err());
+        assert!(SymphoniaDecoder::open(&StreamSource::LocalFile(missing.clone())).is_err());
+
+        let wav_first = dir.path().join("valid_first.wav");
+        let wav_third = dir.path().join("valid_third.wav");
+        write_synthetic_wav(&wav_first, 48_000, 2, 440.0, 100);
+        write_synthetic_wav(&wav_third, 48_000, 2, 550.0, 100);
+
+        let (mut engine, _tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+        let events = engine.subscribe_events();
+
+        engine
+            .play_queue(
+                vec![
+                    dummy_queue_item("ok-1", &wav_first, 100),
+                    dummy_queue_item("gone-2", &missing, 100),
+                    dummy_queue_item("ok-3", &wav_third, 100),
+                ],
+                0,
+            )
+            .expect("play resilient queue");
+
+        let mut saw_error = false;
+        let mut saw_third = false;
+        let mut saw_stopped = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && !(saw_error && saw_third && saw_stopped) {
+            match events.recv_timeout(Duration::from_millis(30)) {
+                Ok(DomainEvent::ErrorOccurred { .. }) => saw_error = true,
+                Ok(DomainEvent::TrackChanged { track: Some(t) }) if t.id.0 == "ok-3" => {
+                    saw_third = true;
+                }
+                Ok(DomainEvent::PlaybackStateChanged {
+                    state: PlaybackState::Stopped,
+                }) => saw_stopped = true,
+                _ => {}
+            }
+        }
+        assert!(saw_error, "expected ErrorOccurred for missing track");
+        assert!(saw_third, "expected clean advance to third valid track");
+        assert!(saw_stopped, "expected clean Stopped at queue end");
+
+        engine
+            .play_queue(vec![dummy_queue_item("bad", &corrupt_mp3, 100)], 0)
+            .expect("play corrupt item");
+        let mut bad_err = false;
+        let err_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < err_deadline && !bad_err {
+            if let Ok(DomainEvent::ErrorOccurred { .. }) =
+                events.recv_timeout(Duration::from_millis(20))
+            {
+                bad_err = true;
+            }
+        }
+        assert!(bad_err);
+        assert_eq!(engine.snapshot().state, PlaybackState::Stopped);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn stream_cache_evicts_oldest_entries_strictly_under_max_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = StreamCache::new(dir.path().to_path_buf(), 100);
+
+        let key1 = StreamCache::key_for_track("subsonic", "track-1");
+        let key2 = StreamCache::key_for_track("subsonic", "track-2");
+        let key3 = StreamCache::key_for_track("subsonic", "track-3");
+
+        let p1 = cache.allocate_part_path(&key1).expect("part1");
+        std::fs::write(&p1, [1_u8; 60]).expect("write part1");
+        cache.commit_part(&p1, &key1).expect("commit1");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let p2 = cache.allocate_part_path(&key2).expect("part2");
+        std::fs::write(&p2, [2_u8; 60]).expect("write part2");
+        cache.commit_part(&p2, &key2).expect("commit2");
+        assert!(cache.get_cached(&key1).is_none());
+        assert!(cache.get_cached(&key2).is_some());
+
+        std::thread::sleep(Duration::from_millis(20));
+        let p3 = cache.allocate_part_path(&key3).expect("part3");
+        std::fs::write(&p3, [3_u8; 30]).expect("write part3");
+        cache.commit_part(&p3, &key3).expect("commit3");
+
+        assert!(cache.get_cached(&key2).is_some());
+        assert!(cache.get_cached(&key3).is_some());
+
+        let total_disk_bytes: u64 = std::fs::read_dir(cache.dir())
+            .expect("read cache dir")
+            .flatten()
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum();
+        assert!(
+            total_disk_bytes <= cache.max_bytes(),
+            "cache bytes {total_disk_bytes} exceeded budget {}",
+            cache.max_bytes()
+        );
+    }
 }

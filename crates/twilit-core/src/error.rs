@@ -4,6 +4,98 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ts_rs::TS;
 
+const QUERY_SENSITIVE_KEYS: &[&str] = &[
+    "t",
+    "s",
+    "p",
+    "password",
+    "passwd",
+    "pass",
+    "token",
+    "access_token",
+    "auth",
+    "secret",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "sig",
+    "signature",
+];
+
+fn is_query_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | '"' | '\'' | '>' | '<' | ',' | ';')
+}
+
+/// Strips sensitive URL query parameter values (`t=`, `s=`, `p=`, `password=`, `token=`, `api_key=`, etc.)
+/// before storing errors in `AppError` or emitting `tracing` diagnostics.
+#[must_use]
+pub fn redact_sensitive_url(raw: &str) -> String {
+    if !raw.contains('=') {
+        return raw.to_owned();
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0_usize;
+    let len = raw.len();
+
+    while i < len {
+        let Some(rest) = raw.get(i..) else {
+            break;
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+
+        if ch == '?' || ch == '&' {
+            out.push(ch);
+            i += ch.len_utf8();
+
+            let query_start = i;
+            let mut query_end = query_start;
+            while query_end < len {
+                let Some(qrest) = raw.get(query_end..) else {
+                    break;
+                };
+                let Some(qch) = qrest.chars().next() else {
+                    break;
+                };
+                if is_query_boundary(qch) {
+                    break;
+                }
+                query_end += qch.len_utf8();
+            }
+
+            if let Some(query_slice) = raw.get(query_start..query_end) {
+                let mut first = true;
+                for segment in query_slice.split('&') {
+                    if !first {
+                        out.push('&');
+                    }
+                    first = false;
+                    if let Some((key, _val)) = segment.split_once('=') {
+                        let lower_key = key.to_ascii_lowercase();
+                        if QUERY_SENSITIVE_KEYS.contains(&lower_key.as_str()) {
+                            out.push_str(key);
+                            out.push_str("=[REDACTED]");
+                        } else {
+                            out.push_str(segment);
+                        }
+                    } else {
+                        out.push_str(segment);
+                    }
+                }
+            }
+            i = query_end;
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 /// Structured domain error type for `twilit-music` workspace crates.
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -55,12 +147,13 @@ pub struct AppError {
 }
 
 impl AppError {
-    /// Constructs a new serializable application error.
+    /// Constructs a new serializable application error with sensitive URL query parameters redacted.
     #[must_use]
     pub fn new(code: impl Into<String>, message: impl Into<String>, recoverable: bool) -> Self {
+        let raw_msg: String = message.into();
         Self {
             code: code.into(),
-            message: message.into(),
+            message: redact_sensitive_url(&raw_msg),
             recoverable,
         }
     }

@@ -1451,4 +1451,74 @@ mod tests {
         assert_eq!(stats.total_plays, 1);
         assert_eq!(stats.top_tracks[0].track.id, track.id);
     }
+
+    #[test]
+    fn startup_offline_privacy_capabilities_csp_and_error_redaction_hold() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let paths = AppPaths::from_base_dir(temp.path());
+        let state = AppState::with_options(paths, None, false).expect("init AppState");
+
+        // 1. Fresh startup enables only local provider, keeps LRCLIB disabled.
+        let statuses = state.providers.list_statuses().expect("list providers");
+        for status in &statuses {
+            if status.id.as_str() == "local" {
+                assert!(status.enabled);
+                assert!(!status.requires_network);
+            } else {
+                assert!(
+                    !status.enabled,
+                    "network provider {} must start disabled",
+                    status.id
+                );
+            }
+        }
+        assert!(
+            !state
+                .with_db(|db| db.is_lrclib_enabled())
+                .expect("lrclib setting")
+        );
+
+        // 2. AppError strips query secrets & internal stack noise.
+        let leaky = twilit_core::CoreError::Provider {
+            provider: "subsonic".to_owned(),
+            message: "connect error for url (https://music.example/rest/ping.view?u=bob&t=topsecret123&s=salt999&password=pw&token=tok&api_key=key)"
+                .to_owned(),
+        };
+        let app_err = twilit_core::AppError::from(&leaky);
+        let serialized = serde_json::to_string(&app_err).expect("serialize AppError");
+        assert!(!serialized.contains("topsecret123"));
+        assert!(!serialized.contains("salt999"));
+        assert!(!serialized.contains("=pw"));
+        assert!(!serialized.contains("=tok"));
+        assert!(!serialized.contains("=key"));
+        assert!(!serialized.contains("backtrace"));
+
+        // 3. Audit Tauri security config and least-privilege capability manifest.
+        let tauri_conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("parse tauri.conf");
+        assert_eq!(tauri_conf["app"]["withGlobalTauri"], false);
+        assert_eq!(
+            tauri_conf["app"]["security"]["assetProtocol"]["enable"],
+            true
+        );
+        assert_eq!(
+            tauri_conf["app"]["security"]["assetProtocol"]["scope"],
+            serde_json::json!(["$APPCACHE/**"])
+        );
+        let csp = tauri_conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("csp string");
+        assert!(csp.contains("connect-src ipc: http://ipc.localhost;"));
+        assert!(!csp.contains("https:"));
+        assert!(!csp.contains("connect-src *"));
+        assert!(!csp.contains("unsafe-eval"));
+
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("parse capabilities");
+        assert_eq!(
+            cap["permissions"],
+            serde_json::json!(["core:default", "dialog:allow-open"])
+        );
+    }
 }
