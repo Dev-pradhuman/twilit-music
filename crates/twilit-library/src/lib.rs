@@ -4,19 +4,27 @@ pub mod artwork;
 pub mod cache;
 pub mod db;
 pub mod error;
+pub mod lyrics;
 pub mod metadata;
 pub mod migrations;
 pub mod scanner;
+pub mod smart_playlists;
+pub mod stats;
 pub mod watcher;
 
 pub use artwork::{cache_artwork_thumbnail, resolve_artwork_path};
 pub use cache::{artwork_cache_path, blake3_hex};
 pub use db::{DbHealth, LibraryDb, LibraryRoot, PlayHistoryEntry, ProviderConfigRecord, TrackSort};
 pub use error::LibraryError;
+pub use lyrics::{
+    DEFAULT_LRCLIB_API_URL, parse_lrc, resolve_track_lyrics, resolve_track_lyrics_with_url,
+};
 pub use metadata::{
-    ExtractedMetadata, audio_format_from_path, extract_metadata, is_supported_audio_extension,
+    ExtractedMetadata, audio_format_from_path, extract_embedded_lyrics, extract_metadata,
+    is_supported_audio_extension,
 };
 pub use scanner::{ScanSummary, scan_library, scan_roots, scan_single_file};
+pub use smart_playlists::escape_like_pattern;
 pub use watcher::LibraryWatcher;
 
 #[cfg(test)]
@@ -30,7 +38,13 @@ mod tests {
     use std::fs::{self, File};
     use std::io::{Cursor, Write};
     use std::path::Path;
-    use twilit_core::{AudioFormat, CanonicalTrack, ProviderId, TrackId};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use twilit_core::{
+        AudioDspSettings, AudioFormat, CanonicalTrack, EqPreset, EqSettings, ProviderId,
+        ReplayGainInfo, ReplayGainMode, SmartPlaylistRule, SmartPlaylistSort, SmartPlaylistSpec,
+        TrackId,
+    };
 
     fn sample_track(id: &str, title: &str, artist: &str, path: &str) -> CanonicalTrack {
         CanonicalTrack {
@@ -55,6 +69,7 @@ mod tests {
             is_liked: false,
             added_at_unix: 1_700_000_000,
             updated_at_unix: 1_700_000_000,
+            replay_gain: None,
         }
     }
 
@@ -126,9 +141,9 @@ mod tests {
 
         let mut db = LibraryDb::open(&db_file).expect("re-open v1 db");
         assert_eq!(db.schema_version().expect("pre-upgrade version"), 1);
-        let upgraded_version = db.migrate().expect("upgrade v1 -> v3");
-        assert_eq!(upgraded_version, 3);
-        assert_eq!(db.migrate().expect("idempotent v3"), 3);
+        let upgraded_version = db.migrate().expect("upgrade v1 -> v4");
+        assert_eq!(upgraded_version, 4);
+        assert_eq!(db.migrate().expect("idempotent v4"), 4);
 
         let legacy = db
             .get_track(&TrackId("legacy-1".to_owned()))
@@ -137,8 +152,9 @@ mod tests {
         assert_eq!(legacy.title, "Legacy Track");
         assert!(!legacy.is_liked);
         assert!(legacy.artwork_hash.is_none());
+        assert!(legacy.replay_gain.is_none());
 
-        // Also test upgrading directly from v2 -> v3 preserves v2 rows & creates provider_configs.
+        // Also test upgrading directly from v2 -> v4 preserves v2 rows & creates provider_configs + v4 tables.
         let v2_file = temp.path().join("upgrade_v2.db");
         {
             let conn = rusqlite::Connection::open(&v2_file).expect("open v2 sqlite");
@@ -160,7 +176,7 @@ mod tests {
         }
         let mut db2 = LibraryDb::open(&v2_file).expect("re-open v2 db");
         assert_eq!(db2.schema_version().expect("pre-upgrade v2"), 2);
-        assert_eq!(db2.migrate().expect("upgrade v2 -> v3"), 3);
+        assert_eq!(db2.migrate().expect("upgrade v2 -> v4"), 4);
 
         let saved = db2
             .upsert_provider_config(&ProviderConfigRecord {
@@ -174,6 +190,57 @@ mod tests {
             .expect("save provider config");
         assert_eq!(saved.username.as_deref(), Some("alice"));
         assert_eq!(db2.list_provider_configs().expect("list configs").len(), 1);
+
+        // Explicit 0003 -> 0004 upgrade test preserving provider_configs & tracks while adding v4 tables/columns.
+        let v3_file = temp.path().join("upgrade_v3.db");
+        {
+            let conn = rusqlite::Connection::open(&v3_file).expect("open v3 sqlite");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .expect("schema_migrations");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("v1 sql");
+            conn.execute_batch(include_str!(
+                "../migrations/0002_library_scanner_and_likes.sql"
+            ))
+            .expect("v2 sql");
+            conn.execute_batch(include_str!("../migrations/0003_provider_configs.sql"))
+                .expect("v3 sql");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, '0003_provider_configs', 300)",
+                [],
+            )
+            .expect("record v3");
+            conn.execute(
+                "INSERT INTO tracks (id, provider_id, external_id, title, artist, album, duration_ms, file_path, file_size, format, added_at_unix, updated_at_unix)
+                 VALUES ('v3-track', 'local', '/v3.wav', 'V3 Song', 'V3 Artist', 'V3 Album', 2000, '/v3.wav', 1024, 'wav', 300, 300)",
+                [],
+            )
+            .expect("insert v3 track");
+            conn.execute(
+                "INSERT INTO provider_configs (provider_id, kind, enabled, base_url, username, updated_at_unix)
+                 VALUES ('audius', 'audius', 1, 'https://api.audius.co/v1', NULL, 300)",
+                [],
+            )
+            .expect("insert v3 provider");
+        }
+        let mut db3 = LibraryDb::open(&v3_file).expect("re-open v3 db");
+        assert_eq!(db3.schema_version().expect("pre-upgrade v3"), 3);
+        assert_eq!(db3.migrate().expect("upgrade v3 -> v4"), 4);
+        assert_eq!(
+            db3.get_track(&TrackId("v3-track".to_owned()))
+                .expect("v3 track")
+                .expect("exists")
+                .title,
+            "V3 Song"
+        );
+        assert!(
+            db3.get_provider_config("audius")
+                .expect("v3 provider config")
+                .expect("exists")
+                .enabled
+        );
     }
 
     #[test]
@@ -185,12 +252,12 @@ mod tests {
         assert_eq!(db.schema_version().expect("initial version"), 0);
 
         let v = db.migrate().expect("first migrate");
-        assert_eq!(v, 3);
-        assert_eq!(db.migrate().expect("idempotent second migrate"), 3);
+        assert_eq!(v, 4);
+        assert_eq!(db.migrate().expect("idempotent second migrate"), 4);
 
         let health = db.db_health().expect("query db health");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 3);
+        assert_eq!(health.schema_version, 4);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
     }
@@ -502,5 +569,294 @@ mod tests {
         assert!(pruned, "watcher should prune deleted wav file");
 
         watcher.shutdown();
+    }
+
+    #[test]
+    fn lrc_parser_sidecar_embedded_and_lrclib_offline_caching() {
+        // Multi-timestamp synced LRC parsing + header stripping + offset shift.
+        let lrc_raw = "\
+[ti:Midnight Pulse]
+[ar:Synth Artist]
+[offset:500]
+[00:10.00][00:30.250]Chorus line
+[00:02.05]Opening verse
+";
+        let (synced, lines) = parse_lrc(lrc_raw);
+        assert!(synced);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].timestamp_ms, Some(2_550));
+        assert_eq!(lines[0].text, "Opening verse");
+        assert_eq!(lines[1].timestamp_ms, Some(10_500));
+        assert_eq!(lines[2].timestamp_ms, Some(30_750));
+
+        // Unsynced plain text fallback preserves non-empty lines cleanly.
+        let (plain_synced, plain_lines) = parse_lrc("First stanza\n\nSecond stanza\n");
+        assert!(!plain_synced);
+        assert_eq!(plain_lines.len(), 2);
+        assert_eq!(plain_lines[0].timestamp_ms, None);
+
+        // Setup track + embedded tag + sidecar resolution priority + mock LRCLIB HTTP caching.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let audio_path = temp.path().join("song.wav");
+        let no_local_path = temp.path().join("remote_song.wav");
+        write_synthetic_wav(&audio_path, 44_100, 150);
+        write_synthetic_wav(&no_local_path, 44_100, 150);
+
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Song".to_owned());
+        tag.insert_text(ItemKey::ReplayGainTrackGain, "-5.25 dB".to_owned());
+        tag.insert_text(ItemKey::ReplayGainTrackPeak, "0.91".to_owned());
+        tag.insert_text(ItemKey::UnsyncLyrics, "Embedded lyric line".to_owned());
+        tag.save_to_path(&audio_path, WriteOptions::default())
+            .expect("save tag");
+
+        let meta = extract_metadata(&audio_path).expect("extract meta");
+        assert_eq!(
+            meta.replay_gain,
+            Some(ReplayGainInfo {
+                track_gain_db: Some(-5.25),
+                track_peak: Some(0.91),
+                album_gain_db: None,
+                album_peak: None,
+            })
+        );
+
+        let mut db = LibraryDb::open_in_memory().expect("open memory db");
+        db.migrate().expect("migrate");
+        let mut trk_local = sample_track("trk-lrc", "Song", "Synth", &audio_path.to_string_lossy());
+        trk_local.replay_gain = meta.replay_gain;
+        db.upsert_track(&trk_local).expect("insert local track");
+
+        let trk_net = sample_track(
+            "trk-net",
+            "Skyline",
+            "Horizon",
+            &no_local_path.to_string_lossy(),
+        );
+        db.upsert_track(&trk_net).expect("insert net track");
+
+        let shared_db = Arc::new(Mutex::new(db));
+
+        // Step 3: Embedded tag lyrics resolved when no sidecar exists.
+        let embedded = resolve_track_lyrics(&shared_db, &trk_local)
+            .expect("resolve embedded")
+            .expect("embedded present");
+        assert_eq!(embedded.source, "embedded_tag");
+        assert!(!embedded.synced);
+
+        // Step 2: Sidecar `.lrc` overrides embedded tags.
+        let sidecar = audio_path.with_extension("lrc");
+        fs::write(&sidecar, "[00:01.00]Sidecar line\n").expect("write sidecar");
+        let sidecar_res = resolve_track_lyrics(&shared_db, &trk_local)
+            .expect("resolve sidecar")
+            .expect("sidecar present");
+        assert_eq!(sidecar_res.source, "sidecar_lrc");
+        assert!(sidecar_res.synced);
+
+        // Privacy default: when lrclib_enabled = false, zero HTTP calls occur.
+        let offline =
+            resolve_track_lyrics_with_url(&shared_db, &trk_net, "http://127.0.0.1:9/api/get")
+                .expect("offline resolve");
+        assert!(offline.is_none());
+
+        // Enable opt-in LRCLIB, verify 1 HTTP hit + SQLite cache hit on second lookup!
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock lrclib");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hit_clone = Arc::clone(&hit_count);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(&stream);
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        while {
+                            line.clear();
+                            reader.read_line(&mut line).unwrap_or(0) > 2
+                        } {}
+                        hit_clone.fetch_add(1, Ordering::AcqRel);
+                        let body = r#"{"syncedLyrics":"[00:04.20]LRCLIB synced","plainLyrics":"LRCLIB plain","instrumental":false}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        shared_db
+            .lock()
+            .expect("lock")
+            .set_lrclib_enabled(true)
+            .expect("enable lrclib");
+
+        let endpoint = format!("http://127.0.0.1:{port}/api/get");
+        let fetched = resolve_track_lyrics_with_url(&shared_db, &trk_net, &endpoint)
+            .expect("lrclib resolve")
+            .expect("lyrics returned");
+        assert_eq!(fetched.source, "lrclib");
+        assert!(fetched.synced);
+        assert_eq!(fetched.lines[0].text, "LRCLIB synced");
+        assert_eq!(hit_count.load(Ordering::Acquire), 1);
+
+        // Second lookup comes straight from SQLite `track_lyrics` without hitting HTTP server!
+        let cached = resolve_track_lyrics_with_url(&shared_db, &trk_net, &endpoint)
+            .expect("cached resolve")
+            .expect("cached returned");
+        assert_eq!(cached.source, "lrclib");
+        assert_eq!(hit_count.load(Ordering::Acquire), 1);
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn stats_windows_dsp_settings_and_smart_playlist_sql_safety() {
+        let mut db = LibraryDb::open_in_memory().expect("open memory db");
+        db.migrate().expect("migrate");
+
+        // DSP settings & LRCLIB setting persistence.
+        assert!(!db.is_lrclib_enabled().expect("default lrclib false"));
+        let dsp = AudioDspSettings {
+            eq: EqSettings::preset(EqPreset::BassBoost),
+            replay_gain: ReplayGainMode::Album,
+            crossfade_ms: 99_999, // clamped to 12_000
+        };
+        let saved_dsp = db.set_audio_dsp_settings(&dsp).expect("save dsp");
+        assert_eq!(saved_dsp.crossfade_ms, 12_000);
+        assert_eq!(db.get_audio_dsp_settings().expect("read dsp"), saved_dsp);
+
+        // Insert tracks for stats & smart playlist rules (including LIKE wildcard & SQLi probes).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+            .unwrap_or(0);
+
+        let mut t1 = sample_track("t1", "Signal 100%", "Alpha", "/music/t1.flac");
+        t1.genre = Some("100% Synth".to_owned());
+        t1.added_at_unix = now - 2 * 86_400;
+        t1.is_liked = true;
+
+        let mut t2 = sample_track("t2", "Quiet Echo", "Beta", "/music/t2.mp3");
+        t2.format = AudioFormat::Mp3;
+        t2.genre = Some("Ambient".to_owned());
+        t2.added_at_unix = now - 20 * 86_400;
+
+        let mut t3 = sample_track("t3", "Archive Dust", "Alpha", "/music/t3.ogg");
+        t3.format = AudioFormat::Ogg;
+        t3.genre = Some("Classical".to_owned());
+        t3.added_at_unix = now - 60 * 86_400;
+
+        db.upsert_track(&t1).expect("t1");
+        db.upsert_track(&t2).expect("t2");
+        db.upsert_track(&t3).expect("t3");
+        db.set_track_liked(&t1.id, true).expect("like t1");
+
+        // Record plays at 2 days ago, 15 days ago, and 45 days ago.
+        db.record_play_at(&t1.id, now - 2 * 86_400, 120_000)
+            .expect("play t1");
+        db.record_play_at(&t1.id, now - 15 * 86_400, 60_000)
+            .expect("play t1 old");
+        db.record_play_at(&t2.id, now - 45 * 86_400, 90_000)
+            .expect("play t2 ancient");
+
+        let stats_7d = db.listening_stats(Some(7), 10).expect("stats 7d");
+        assert_eq!(stats_7d.total_plays, 1);
+        assert_eq!(stats_7d.total_duration_ms, 120_000);
+
+        let stats_30d = db.listening_stats(Some(30), 10).expect("stats 30d");
+        assert_eq!(stats_30d.total_plays, 2);
+        assert_eq!(stats_30d.total_duration_ms, 180_000);
+
+        let stats_all = db.listening_stats(None, 10).expect("stats all");
+        assert_eq!(stats_all.total_plays, 3);
+        assert_eq!(stats_all.total_duration_ms, 270_000);
+        assert_eq!(stats_all.top_artists[0].artist, "Alpha");
+        assert_eq!(stats_all.top_albums.len(), 2);
+        assert_eq!(stats_all.top_albums[0].artist, "Alpha");
+        assert_eq!(stats_all.top_albums[0].play_count, 2);
+
+        // Smart playlist rule evaluation + LIKE '%' wildcard escaping + SQL injection safety.
+        let liked_and_played = db
+            .create_smart_playlist(
+                "Favorites 2+",
+                &SmartPlaylistSpec {
+                    match_all: true,
+                    rules: vec![
+                        SmartPlaylistRule::LikedOnly,
+                        SmartPlaylistRule::MinPlayCount(2),
+                    ],
+                    sort_by: SmartPlaylistSort::MostPlayedDesc,
+                    limit: Some(50),
+                },
+            )
+            .expect("create smart playlist");
+        assert_eq!(liked_and_played.track_count, 1);
+        let loaded = db
+            .get_smart_playlist_tracks(&liked_and_played.id)
+            .expect("get tracks");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id.0, "t1");
+
+        // '%' literal in genre only matches t1 ("100% Synth"), NOT Ambient/Classical!
+        let wildcard_hits = db
+            .evaluate_smart_playlist_spec(&SmartPlaylistSpec {
+                match_all: true,
+                rules: vec![SmartPlaylistRule::GenreContains("%".to_owned())],
+                sort_by: SmartPlaylistSort::TitleAsc,
+                limit: None,
+            })
+            .expect("wildcard eval");
+        assert_eq!(wildcard_hits.len(), 1);
+        assert_eq!(wildcard_hits[0].id.0, "t1");
+
+        // SQL injection string bound safely as parameter without breaking schema or dropping tables.
+        let sqli_hits = db
+            .evaluate_smart_playlist_spec(&SmartPlaylistSpec {
+                match_all: true,
+                rules: vec![SmartPlaylistRule::GenreContains(
+                    "Ambient'; DROP TABLE tracks; --".to_owned(),
+                )],
+                sort_by: SmartPlaylistSort::TitleAsc,
+                limit: None,
+            })
+            .expect("sqli safe");
+        assert!(sqli_hits.is_empty());
+        assert_eq!(db.db_health().expect("tracks intact").track_count, 3);
+
+        // AddedWithinDays + FormatEquals checks.
+        let recent_mp3_or_flac = db
+            .evaluate_smart_playlist_spec(&SmartPlaylistSpec {
+                match_all: false,
+                rules: vec![
+                    SmartPlaylistRule::FormatEquals(AudioFormat::Mp3),
+                    SmartPlaylistRule::AddedWithinDays(7),
+                ],
+                sort_by: SmartPlaylistSort::TitleAsc,
+                limit: None,
+            })
+            .expect("or eval");
+        assert_eq!(recent_mp3_or_flac.len(), 2);
+
+        assert!(
+            db.delete_smart_playlist(&liked_and_played.id)
+                .expect("delete smart playlist")
+        );
+        assert!(db.list_smart_playlists().expect("empty").is_empty());
     }
 }

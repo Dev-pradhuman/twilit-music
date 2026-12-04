@@ -11,14 +11,21 @@ import {
   PlaylistDetailView,
 } from "./components/DetailViews";
 import { ExploreView } from "./components/ExploreView";
+import { EqModal } from "./components/EqModal";
 import { FoldersView } from "./components/FoldersView";
+import { LyricsDrawer } from "./components/LyricsDrawer";
 import { NowPlayingBar } from "./components/NowPlayingBar";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SearchHeader } from "./components/SearchHeader";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
+import {
+  SmartPlaylistBuilderModal,
+  SmartPlaylistView,
+} from "./components/SmartPlaylistView";
 import { LikedView, SongsView } from "./components/SongsView";
+import { StatsView } from "./components/StatsView";
 
 function DesktopShell() {
   const { state, actions, searchInputRef } = useTwilitStore();
@@ -99,6 +106,12 @@ function DesktopShell() {
         return <LikedView />;
       case "playlist":
         return <PlaylistDetailView playlistId={state.nav.playlistId} />;
+      case "smartPlaylist":
+        return (
+          <SmartPlaylistView smartPlaylistId={state.nav.smartPlaylistId} />
+        );
+      case "stats":
+        return <StatsView />;
       case "folders":
         return <FoldersView />;
       case "explore":
@@ -121,6 +134,7 @@ function DesktopShell() {
               {renderMainView()}
             </main>
             <QueueDrawer />
+            <LyricsDrawer />
 
             {state.toast !== null && (
               <div
@@ -152,6 +166,8 @@ function DesktopShell() {
       </div>
 
       <NowPlayingBar />
+      <EqModal />
+      <SmartPlaylistBuilderModal />
     </div>
   );
 }

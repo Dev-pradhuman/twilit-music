@@ -3,6 +3,7 @@
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+pub mod eq;
 pub mod error;
 pub mod http_source;
 pub mod output;
@@ -11,8 +12,9 @@ pub mod resampler;
 pub mod stream_cache;
 
 pub use decoder::{DecodedPacketInfo, DecodedStreamInfo, SymphoniaDecoder};
-pub use dsp::DspControl;
+pub use dsp::{DspControl, PeakLimiter, apply_gain_in_place, replay_gain_linear};
 pub use engine::{AudioEngine, queue_item_from_local_path};
+pub use eq::EqFilterBank;
 pub use error::AudioError;
 pub use http_source::HttpMediaSource;
 pub use output::{
@@ -31,8 +33,8 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
     use twilit_core::{
-        AudioFormat, CanonicalTrack, DomainEvent, PlaybackState, ProviderId, QueueItem, RepeatMode,
-        StreamSource, TrackId,
+        AudioDspSettings, AudioFormat, CanonicalTrack, DomainEvent, EqSettings, PlaybackState,
+        ProviderId, QueueItem, RepeatMode, ReplayGainInfo, ReplayGainMode, StreamSource, TrackId,
     };
 
     /// Generates a deterministic 16-bit PCM stereo WAV file with a pure sine wave in `path`.
@@ -100,6 +102,7 @@ mod tests {
             is_liked: false,
             added_at_unix: 0,
             updated_at_unix: 0,
+            replay_gain: None,
         };
         QueueItem::from_track(format!("qi:{id}"), track, true)
     }
@@ -561,6 +564,147 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert!(engine.queue().is_empty());
         assert_eq!(engine.snapshot().state, PlaybackState::Stopped);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn eq_filter_bank_flat_passthrough_and_target_band_boost() {
+        let sample_rate = 48_000_u32;
+        let frames = 4_800_usize; // 100ms at 48 kHz
+        let freq_hz = 1_000.0_f32;
+        let mut dry = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let t = (frame as f32) / (sample_rate as f32);
+            let s = (TAU * freq_hz * t).sin() * 0.2;
+            dry.push(s);
+            dry.push(s);
+        }
+
+        // Flat (enabled with 0dB on all bands) passes signal within floating-point epsilon.
+        let mut eq = EqFilterBank::new(sample_rate);
+        let flat = EqSettings {
+            enabled: true,
+            preamp_db: 0.0,
+            bands_db: [0.0; 10],
+        };
+        eq.update_settings(&flat);
+        let mut flat_out = dry.clone();
+        eq.process_interleaved(&mut flat_out, 2);
+        let max_err = dry
+            .iter()
+            .zip(flat_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1e-6, "flat EQ error too large: {max_err}");
+
+        // +6 dB boost at band 5 (1 kHz center) doubles ~2x steady-state RMS energy at 1 kHz.
+        let mut boost_settings = flat;
+        boost_settings.bands_db[5] = 6.0;
+        eq.reset();
+        eq.update_settings(&boost_settings);
+        let mut boosted = dry.clone();
+        eq.process_interleaved(&mut boosted, 2);
+
+        // Compare steady-state second half after filter settle.
+        let half = frames;
+        let rms = |slice: &[f32]| -> f32 {
+            let sum_sq: f32 = slice.iter().map(|v| v * v).sum();
+            (sum_sq / (slice.len() as f32)).sqrt()
+        };
+        let dry_rms = rms(&dry[half..]);
+        let boost_rms = rms(&boosted[half..]);
+        let gain_ratio = boost_rms / dry_rms;
+        assert!(
+            gain_ratio > 1.85 && gain_ratio < 2.15,
+            "expected ~2.0x (+6dB) RMS boost at 1kHz, got {gain_ratio}"
+        );
+    }
+
+    #[test]
+    fn replay_gain_and_peak_limiter_prevent_clipping() {
+        let rg = ReplayGainInfo {
+            track_gain_db: Some(6.0206),
+            track_peak: Some(0.8),
+            album_gain_db: Some(-6.0),
+            album_peak: Some(0.95),
+        };
+        // Track mode has +6dB (~2.0x), but peak=0.8 caps multiplier at 1.0/0.8 = 1.25.
+        let track_gain = replay_gain_linear(ReplayGainMode::Track, Some(rg));
+        assert!((track_gain - 1.25).abs() < 1e-4, "got {track_gain}");
+
+        // Album mode uses album_gain_db = -6dB (~0.5012x).
+        let album_gain = replay_gain_linear(ReplayGainMode::Album, Some(rg));
+        assert!((album_gain - 0.50118).abs() < 1e-3, "got {album_gain}");
+
+        // Peak limiter keeps boosted peaks <= 0.99 while leaving sub-threshold signals exact.
+        let mut limiter = PeakLimiter::new(48_000);
+        let mut hot = vec![1.6_f32, -1.6_f32, 1.4_f32, -1.4_f32];
+        limiter.process_interleaved(&mut hot, 2);
+        for s in hot {
+            assert!(s.abs() <= 1.0, "sample exceeded [-1.0, 1.0]: {s}");
+        }
+    }
+
+    #[test]
+    fn engine_applies_live_dsp_settings_and_equal_power_crossfade() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_a = dir.path().join("track_a.wav");
+        let wav_b = dir.path().join("track_b.wav");
+        // Distinct tones & durations: 120ms each at 48kHz.
+        write_synthetic_wav(&wav_a, 48_000, 2, 440.0, 120);
+        write_synthetic_wav(&wav_b, 48_000, 2, 660.0, 120);
+
+        let (mut engine, tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+
+        let settings = AudioDspSettings {
+            eq: EqSettings {
+                enabled: true,
+                preamp_db: 0.0,
+                bands_db: [0.0; 10],
+            },
+            replay_gain: ReplayGainMode::Track,
+            crossfade_ms: 40, // 40ms overlap => 120 + 120 - 40 = 200ms (~9,600 frames)
+        };
+        engine
+            .update_dsp_settings(settings.clone())
+            .expect("update dsp settings");
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(engine.dsp_settings(), settings);
+
+        engine
+            .play_queue(
+                vec![
+                    dummy_queue_item("cf-a", &wav_a, 120),
+                    dummy_queue_item("cf-b", &wav_b, 120),
+                ],
+                0,
+            )
+            .expect("play crossfaded queue");
+
+        let mut captured = tap.collect_samples(9_600 * 2, Duration::from_secs(2));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while engine.snapshot().state != PlaybackState::Stopped
+            && std::time::Instant::now() < deadline
+        {
+            captured.extend(tap.drain_available());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        captured.extend(tap.drain_available());
+
+        let captured_frames = captured.len() / 2;
+        // 240ms gapless = 11,520 frames; 40ms crossfade overlaps => ~9,600 frames with zero NaNs/clipping.
+        assert!(
+            (9_400..=9_800).contains(&captured_frames),
+            "expected ~9600 overlapped frames, got {captured_frames}"
+        );
+        assert!(captured.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         engine.shutdown();
     }
 }

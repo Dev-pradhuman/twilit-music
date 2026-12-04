@@ -399,6 +399,7 @@ impl SubsonicProvider {
             is_liked: false,
             added_at_unix: 0,
             updated_at_unix: 0,
+            replay_gain: None,
         }
     }
 }

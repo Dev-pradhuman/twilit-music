@@ -4,10 +4,148 @@
 //! atomic operations with zero allocations, zero mutexes, and zero blocking.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use twilit_core::{ReplayGainInfo, ReplayGainMode};
 
 const MAX_VOLUME: f32 = 1.5;
 const FRAME_MASK_48: u64 = (1_u64 << 48) - 1;
 const EPOCH_SHIFT: u32 = 48;
+const LIMITER_CEILING: f32 = 0.99;
+const REPLAYGAIN_MIN_DB: f32 = -24.0;
+const REPLAYGAIN_MAX_DB: f32 = 24.0;
+
+/// Computes the linear ReplayGain multiplier with peak-based anti-clipping protection.
+#[must_use]
+pub fn replay_gain_linear(mode: ReplayGainMode, info: Option<ReplayGainInfo>) -> f32 {
+    if mode == ReplayGainMode::Off {
+        return 1.0;
+    }
+    let Some(rg) = info else {
+        return 1.0;
+    };
+
+    let (gain_db, peak) = match mode {
+        ReplayGainMode::Off => return 1.0,
+        ReplayGainMode::Track => {
+            if let Some(db) = rg.track_gain_db {
+                (db, rg.track_peak.or(rg.album_peak))
+            } else if let Some(db) = rg.album_gain_db {
+                (db, rg.album_peak.or(rg.track_peak))
+            } else {
+                return 1.0;
+            }
+        }
+        ReplayGainMode::Album => {
+            if let Some(db) = rg.album_gain_db {
+                (db, rg.album_peak.or(rg.track_peak))
+            } else if let Some(db) = rg.track_gain_db {
+                (db, rg.track_peak.or(rg.album_peak))
+            } else {
+                return 1.0;
+            }
+        }
+    };
+
+    if !gain_db.is_finite() {
+        return 1.0;
+    }
+    let clamped_db = gain_db.clamp(REPLAYGAIN_MIN_DB, REPLAYGAIN_MAX_DB);
+    let mut linear = 10.0_f32.powf(clamped_db / 20.0);
+
+    if let Some(p) = peak
+        && p.is_finite()
+        && p > 0.0
+        && p * linear > 1.0
+    {
+        linear = 1.0 / p;
+    }
+
+    linear
+}
+
+/// Multiplies interleaved samples in-place by `linear_gain` cleanly when non-unity.
+pub fn apply_gain_in_place(samples: &mut [f32], linear_gain: f32) {
+    if !linear_gain.is_finite() || (linear_gain - 1.0).abs() < 1e-6 {
+        return;
+    }
+    for s in samples {
+        *s *= linear_gain;
+    }
+}
+
+/// Zero-allocation coupled-channel peak limiter preventing post-EQ/ReplayGain clipping.
+#[derive(Debug, Clone)]
+pub struct PeakLimiter {
+    gain: f32,
+    release_coeff: f32,
+}
+
+impl PeakLimiter {
+    /// Initializes the limiter calibrated for `sample_rate_hz`.
+    #[must_use]
+    pub fn new(sample_rate_hz: u32) -> Self {
+        let sr = f64::from(sample_rate_hz.max(1)) as f32;
+        let release_coeff = (-1.0_f32 / (0.05_f32 * sr)).exp();
+        Self {
+            gain: 1.0,
+            release_coeff,
+        }
+    }
+
+    /// Resets limiter gain envelope to unity on seek or track skip.
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    /// Limits interleaved audio frames to `<= 1.0` without distorting signals `<= 0.99`.
+    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
+        if channels == 0 || samples.is_empty() {
+            return;
+        }
+        for frame in samples.chunks_exact_mut(channels) {
+            let mut peak = 0.0_f32;
+            for &s in frame.iter() {
+                let abs = if s.is_finite() { s.abs() } else { 1.0 };
+                if abs > peak {
+                    peak = abs;
+                }
+            }
+
+            if peak > LIMITER_CEILING {
+                let desired = LIMITER_CEILING / peak;
+                if desired < self.gain {
+                    self.gain = desired;
+                } else {
+                    self.gain =
+                        self.release_coeff * self.gain + (1.0 - self.release_coeff) * desired;
+                }
+            } else if self.gain < 0.999_99 {
+                self.gain = self.release_coeff * self.gain + (1.0 - self.release_coeff);
+                if self.gain > 0.999_99 {
+                    self.gain = 1.0;
+                }
+            } else {
+                self.gain = 1.0;
+            }
+
+            let g = self.gain;
+            if g < 0.999_99 {
+                for s in frame {
+                    *s = if s.is_finite() {
+                        (*s * g).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            } else {
+                for s in frame {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Lock-free atomic audio parameter and playback-epoch state.
 #[derive(Debug)]

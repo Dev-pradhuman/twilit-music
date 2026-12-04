@@ -6,12 +6,12 @@ use lofty::picture::PictureType;
 use lofty::tag::{Accessor, ItemKey};
 use std::fs;
 use std::path::Path;
-use twilit_core::AudioFormat;
+use twilit_core::{AudioFormat, ReplayGainInfo};
 
 const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "m4a", "ogg", "opus", "aac"];
 
-/// Parsed audio tags, stream properties, and optional cover-art image bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Parsed audio tags, stream properties, ReplayGain tags, and optional cover-art bytes.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedMetadata {
     pub title: String,
     pub artist: String,
@@ -26,6 +26,7 @@ pub struct ExtractedMetadata {
     pub sample_rate_hz: Option<u32>,
     pub format: AudioFormat,
     pub cover_art_bytes: Option<Vec<u8>>,
+    pub replay_gain: Option<ReplayGainInfo>,
 }
 
 /// Returns `true` when `path` has a supported v0.1 audio extension (case-insensitive).
@@ -107,6 +108,8 @@ pub fn extract_metadata(path: &Path) -> Result<ExtractedMetadata, LibraryError> 
         .or_else(|| pictures.first())
         .map(|p| p.data().to_vec());
 
+    let replay_gain = parse_replay_gain_from_tag(tag);
+
     Ok(ExtractedMetadata {
         title,
         artist,
@@ -121,7 +124,74 @@ pub fn extract_metadata(path: &Path) -> Result<ExtractedMetadata, LibraryError> 
         sample_rate_hz,
         format,
         cover_art_bytes,
+        replay_gain,
     })
+}
+
+/// Reads embedded synced/unsynced lyrics tags (`ItemKey::Lyrics` or `UnsyncLyrics`) read-only via `lofty`.
+#[must_use]
+pub fn extract_embedded_lyrics(path: &Path) -> Option<String> {
+    let tagged = lofty::read_from_path(path).ok()?;
+    for tag in tagged.primary_tag().into_iter().chain(tagged.tags().iter()) {
+        if let Some(raw) = tag
+            .get_string(ItemKey::Lyrics)
+            .or_else(|| tag.get_string(ItemKey::UnsyncLyrics))
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_replay_gain_from_tag(tag: &lofty::tag::Tag) -> Option<ReplayGainInfo> {
+    let track_gain_db = tag
+        .get_string(ItemKey::ReplayGainTrackGain)
+        .and_then(parse_rg_db);
+    let track_peak = tag
+        .get_string(ItemKey::ReplayGainTrackPeak)
+        .and_then(parse_rg_peak);
+    let album_gain_db = tag
+        .get_string(ItemKey::ReplayGainAlbumGain)
+        .and_then(parse_rg_db);
+    let album_peak = tag
+        .get_string(ItemKey::ReplayGainAlbumPeak)
+        .and_then(parse_rg_peak);
+
+    if track_gain_db.is_none()
+        && track_peak.is_none()
+        && album_gain_db.is_none()
+        && album_peak.is_none()
+    {
+        None
+    } else {
+        Some(ReplayGainInfo {
+            track_gain_db,
+            track_peak,
+            album_gain_db,
+            album_peak,
+        })
+    }
+}
+
+fn parse_rg_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
+        .strip_suffix("dB")
+        .or_else(|| trimmed.strip_suffix("db"))
+        .or_else(|| trimmed.strip_suffix("DB"))
+        .unwrap_or(trimmed)
+        .trim();
+    numeric.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_rg_peak(raw: &str) -> Option<f32> {
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn fallback_title_from_path(path: &Path) -> String {
@@ -166,5 +236,6 @@ fn fallback_metadata(
         sample_rate_hz,
         format,
         cover_art_bytes: None,
+        replay_gain: None,
     }
 }

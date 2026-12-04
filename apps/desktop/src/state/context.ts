@@ -2,7 +2,9 @@ import { createContext, useContext, type RefObject } from "react";
 import type {
   AlbumSummary,
   ArtistSummary,
+  AudioDspSettings,
   CanonicalTrack,
+  SmartPlaylistSpec,
   SubsonicConfigInput,
   TrackSort,
 } from "../bindings";
@@ -12,6 +14,9 @@ export interface TwilitActions {
   setNav: (nav: NavView) => void;
   setSort: (sort: TrackSort) => void;
   toggleQueue: (open?: boolean) => void;
+  toggleDspModal: (open?: boolean) => void;
+  toggleLyrics: (open?: boolean) => void;
+  toggleSmartBuilder: (open?: boolean) => void;
   dismissToast: () => void;
   playTracks: (trackIds: string[], startIndex: number) => Promise<void>;
   playShuffled: (trackIds: string[]) => Promise<void>;
@@ -65,6 +70,16 @@ export interface TwilitActions {
   selectOnlineProvider: (providerId: string) => void;
   browseOnline: (providerId: string) => Promise<void>;
   searchOnline: (providerId: string, query: string) => Promise<void>;
+  updateDspSettings: (settings: AudioDspSettings) => Promise<void>;
+  setLrclibEnabled: (enabled: boolean) => Promise<void>;
+  refreshTrackLyrics: (trackId: string) => Promise<void>;
+  setStatsWindowDays: (windowDays: number | null) => void;
+  refreshStats: (windowDays: number | null) => Promise<void>;
+  createSmartPlaylist: (
+    name: string,
+    spec: SmartPlaylistSpec,
+  ) => Promise<string | null>;
+  deleteSmartPlaylist: (id: string) => Promise<void>;
 }
 
 export interface TwilitContextValue {

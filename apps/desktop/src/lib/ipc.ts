@@ -4,18 +4,23 @@ import type {
   AlbumSummary,
   AppPaths,
   ArtistSummary,
+  AudioDspSettings,
   CanonicalTrack,
   DbHealth,
   DomainEvent,
   HealthStatus,
   LibraryRoot,
+  ListeningStats,
   PlaybackSnapshot,
   Playlist,
   ProviderStatus,
   QueueItem,
   RepeatMode,
   ScanSummary,
+  SmartPlaylist,
+  SmartPlaylistSpec,
   SubsonicConfigInput,
+  TrackLyrics,
   TrackSort,
 } from "../bindings";
 
@@ -235,6 +240,41 @@ export const twilitIpc = {
     playNext: boolean,
   ): Promise<void> {
     return invokeVoid("online_enqueue_tracks", { tracks, playNext });
+  },
+  audioGetDspSettings(): Promise<AudioDspSettings> {
+    return invoke<AudioDspSettings>("audio_get_dsp_settings");
+  },
+  audioUpdateDspSettings(settings: AudioDspSettings): Promise<AudioDspSettings> {
+    return invoke<AudioDspSettings>("audio_update_dsp_settings", { settings });
+  },
+  lyricsGetForTrack(trackId: string): Promise<TrackLyrics | null> {
+    return invoke<TrackLyrics | null>("lyrics_get_for_track", { trackId });
+  },
+  lyricsGetLrclibEnabled(): Promise<boolean> {
+    return invoke<boolean>("lyrics_get_lrclib_enabled");
+  },
+  lyricsSetLrclibEnabled(enabled: boolean): Promise<boolean> {
+    return invoke<boolean>("lyrics_set_lrclib_enabled", { enabled });
+  },
+  statsGetOverview(windowDays?: number | null): Promise<ListeningStats> {
+    return invoke<ListeningStats>("stats_get_overview", {
+      windowDays: windowDays ?? null,
+    });
+  },
+  smartPlaylistCreate(
+    name: string,
+    spec: SmartPlaylistSpec,
+  ): Promise<SmartPlaylist> {
+    return invoke<SmartPlaylist>("smart_playlist_create", { name, spec });
+  },
+  smartPlaylistList(): Promise<SmartPlaylist[]> {
+    return invoke<SmartPlaylist[]>("smart_playlist_list");
+  },
+  smartPlaylistGetTracks(id: string): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("smart_playlist_get_tracks", { id });
+  },
+  smartPlaylistDelete(id: string): Promise<boolean> {
+    return invoke<boolean>("smart_playlist_delete", { id });
   },
   subscribeDomainEvents(
     handler: (event: DomainEvent) => void,

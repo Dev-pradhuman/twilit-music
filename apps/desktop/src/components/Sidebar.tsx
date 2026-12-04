@@ -1,5 +1,6 @@
 import { useState, type SyntheticEvent } from "react";
 import {
+  BarChart3,
   Disc3,
   FolderOpen,
   Globe,
@@ -11,6 +12,7 @@ import {
   Plus,
   Settings,
   ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 import { useTwilitStore } from "../state/context";
 import type { NavView } from "../state/reducer";
@@ -53,7 +55,7 @@ export function Sidebar() {
   );
 
   const navItems: Array<{
-    kind: "songs" | "albums" | "artists" | "liked" | "folders";
+    kind: "songs" | "albums" | "artists" | "liked" | "stats" | "folders";
     label: string;
     count?: number;
     icon: typeof Music;
@@ -71,6 +73,11 @@ export function Sidebar() {
       label: "Liked Songs",
       count: state.likedTracks.length,
       icon: Heart,
+    },
+    {
+      kind: "stats",
+      label: "Insights",
+      icon: BarChart3,
     },
     {
       kind: "folders",
@@ -195,8 +202,68 @@ export function Sidebar() {
         </button>
       </nav>
 
-      <div className="mt-5 flex min-h-0 flex-1 flex-col border-t border-white/[0.06] pt-3">
+      <div className="mt-4 flex min-h-0 flex-1 flex-col overflow-y-auto border-t border-white/[0.06] pt-3">
         <div className="flex items-center justify-between px-4 pb-1.5">
+          <p className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
+            Smart Playlists
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              actions.toggleSmartBuilder(true);
+            }}
+            title="New Smart Playlist"
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            New
+          </button>
+        </div>
+
+        <div className="mb-3 space-y-0.5 px-2.5">
+          {state.smartPlaylists.length === 0 ? (
+            <p className="px-2.5 py-1 text-xs text-zinc-600">
+              No smart playlists yet.
+            </p>
+          ) : (
+            state.smartPlaylists.map((sp) => {
+              const active =
+                state.nav.kind === "smartPlaylist" &&
+                state.nav.smartPlaylistId === sp.id;
+              return (
+                <button
+                  key={sp.id}
+                  type="button"
+                  onClick={() => {
+                    actions.setNav({
+                      kind: "smartPlaylist",
+                      smartPlaylistId: sp.id,
+                    });
+                  }}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-sm transition-colors ${
+                    active
+                      ? "bg-white/[0.08] font-medium text-white"
+                      : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Sparkles
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        active ? "text-violet-400" : "text-zinc-500"
+                      }`}
+                    />
+                    <span className="truncate">{sp.name}</span>
+                  </span>
+                  <span className="ml-2 shrink-0 text-xs tabular-nums text-zinc-500">
+                    {sp.trackCount}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        <div className="flex items-center justify-between border-t border-white/[0.06] px-4 pt-3 pb-1.5">
           <p className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
             Playlists
           </p>
@@ -240,7 +307,7 @@ export function Sidebar() {
           </form>
         )}
 
-        <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-3">
+        <div className="space-y-0.5 px-2.5 pb-3">
           {state.playlists.length === 0 ? (
             <p className="px-2.5 py-2 text-xs text-zinc-600">
               No playlists yet.

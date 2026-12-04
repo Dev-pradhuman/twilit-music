@@ -75,6 +75,7 @@ impl OsMediaControls {
             DomainEvent::QueueUpdated { .. }
             | DomainEvent::LibraryScanProgress { .. }
             | DomainEvent::LibraryUpdated { .. }
+            | DomainEvent::DspSettingsUpdated { .. }
             | DomainEvent::ErrorOccurred { .. } => {}
         }
     }

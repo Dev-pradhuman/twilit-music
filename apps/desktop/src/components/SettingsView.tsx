@@ -5,6 +5,7 @@ import {
   HardDrive,
   KeyRound,
   Loader2,
+  MicVocal,
   Power,
   RefreshCw,
   Server,
@@ -320,6 +321,55 @@ export function SettingsView() {
               </button>
             </div>
           </form>
+        </div>
+
+        {/* Online Lyrics Lookup (LRCLIB) */}
+        <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#18181d] text-violet-400">
+                <MicVocal className="h-5 w-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Online Lyrics Lookup (LRCLIB)
+                  </h2>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      state.lrclibEnabled
+                        ? "bg-violet-500/20 text-violet-300"
+                        : "bg-white/[0.06] text-zinc-500"
+                    }`}
+                  >
+                    {state.lrclibEnabled ? "Enabled" : "Disabled (Offline)"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Off by default. Sidecar <span className="font-mono">.lrc</span>{" "}
+                  files and embedded tags are always checked first; when
+                  enabled, missing lyrics query{" "}
+                  <span className="font-mono text-zinc-300">lrclib.net</span>{" "}
+                  by title/artist/duration and cache locally in SQLite.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                void actions.setLrclibEnabled(!state.lrclibEnabled);
+              }}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition-colors ${
+                state.lrclibEnabled
+                  ? "border border-white/[0.1] bg-[#18181d] text-zinc-200 hover:bg-rose-500/15 hover:text-rose-300"
+                  : "bg-violet-500 text-white hover:bg-violet-400"
+              }`}
+            >
+              <Power className="h-3.5 w-3.5" />
+              {state.lrclibEnabled ? "Disable LRCLIB" : "Enable LRCLIB"}
+            </button>
+          </div>
         </div>
       </div>
     </section>

@@ -26,6 +26,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0003_provider_configs",
         sql: include_str!("../migrations/0003_provider_configs.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_advanced_features",
+        sql: include_str!("../migrations/0004_advanced_features.sql"),
+    },
 ];
 
 fn unix_now_secs() -> i64 {

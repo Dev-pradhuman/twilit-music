@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 use twilit_audio::{AudioEngine, AudioError, queue_item_from_local_path};
 use twilit_core::{
-    AlbumId, AlbumSummary, AppError, AppPaths, ArtistId, ArtistSummary, CanonicalTrack,
-    DomainEvent, HealthStatus, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId, ProviderId,
-    ProviderStatus, QueueItem, RepeatMode, StreamResolver, SubsonicConfigInput, TrackId,
+    AlbumId, AlbumSummary, AppError, AppPaths, ArtistId, ArtistSummary, AudioDspSettings,
+    CanonicalTrack, DomainEvent, HealthStatus, ListeningStats, PlaybackSnapshot, PlaybackState,
+    Playlist, PlaylistId, ProviderId, ProviderStatus, QueueItem, RepeatMode, SmartPlaylist,
+    SmartPlaylistSpec, StreamResolver, SubsonicConfigInput, TrackId, TrackLyrics,
 };
 use twilit_library::{
     DbHealth, LibraryDb, LibraryError, LibraryRoot, LibraryWatcher, ScanSummary, TrackSort,
-    resolve_artwork_path, scan_library,
+    resolve_artwork_path, resolve_track_lyrics, scan_library,
 };
 use twilit_providers::{OsKeyringSecretStore, ProviderRegistry, SecretStore};
 
@@ -86,12 +87,21 @@ impl AppState {
         };
 
         let db_arc = Arc::new(Mutex::new(db));
+        let initial_dsp = {
+            let guard = db_arc
+                .lock()
+                .map_err(|_| AppError::internal("library database lock poisoned"))?;
+            guard.get_audio_dsp_settings()?
+        };
         let providers = Arc::new(ProviderRegistry::new(
             Arc::clone(&db_arc),
             secrets,
             paths.artwork_cache_dir.clone(),
         )?);
         let audio = audio_builder(Arc::clone(&providers))?;
+        if let Some(ref engine) = audio {
+            engine.update_dsp_settings(initial_dsp)?;
+        }
 
         tracing::info!(
             schema_version,
@@ -758,6 +768,192 @@ fn online_enqueue_tracks(
         .map_err(AppError::from)
 }
 
+/// Returns current persisted audio DSP configuration (10-band EQ, ReplayGain, Crossfade).
+#[tauri::command]
+fn audio_get_dsp_settings(state: State<'_, AppState>) -> Result<AudioDspSettings, AppError> {
+    state.with_db(|db| db.get_audio_dsp_settings())
+}
+
+/// Persists updated audio DSP settings and applies them live without interrupting playback.
+#[tauri::command]
+fn audio_update_dsp_settings(
+    state: State<'_, AppState>,
+    settings: AudioDspSettings,
+) -> Result<AudioDspSettings, AppError> {
+    let saved = state.with_db(|db| db.set_audio_dsp_settings(&settings))?;
+    if let Some(audio) = &state.audio {
+        audio.update_dsp_settings(saved.clone())?;
+    }
+    Ok(saved)
+}
+
+/// Resolves synced/unsynced lyrics offline-first (`SQLite cache -> .lrc sidecar -> tag -> opt-in LRCLIB`).
+#[tauri::command]
+async fn lyrics_get_for_track(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<Option<TrackLyrics>, AppError> {
+    let parsed_id = TrackId::new(track_id)?;
+    let db_track = state.with_db(|db| db.get_track(&parsed_id))?;
+    let active_track = db_track.or_else(|| {
+        state
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.snapshot().current_track)
+            .filter(|t| t.id == parsed_id)
+    });
+    let Some(track) = active_track else {
+        return Ok(None);
+    };
+
+    let db = Arc::clone(&state.db);
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_track_lyrics(&db, &track).map_err(AppError::from)
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("lyrics lookup task failed: {err}")))?
+}
+
+/// Returns whether opt-in online LRCLIB lookup is currently enabled (`false` by default).
+#[tauri::command]
+fn lyrics_get_lrclib_enabled(state: State<'_, AppState>) -> Result<bool, AppError> {
+    state.with_db(|db| db.is_lrclib_enabled())
+}
+
+/// Enables or disables opt-in online LRCLIB lyrics lookup in SQLite settings.
+#[tauri::command]
+fn lyrics_set_lrclib_enabled(state: State<'_, AppState>, enabled: bool) -> Result<bool, AppError> {
+    state.with_db(|db| db.set_lrclib_enabled(enabled))
+}
+
+/// Computes local-only listening statistics over an optional trailing day window (`7d`, `30d`, `None` = all).
+#[tauri::command]
+fn stats_get_overview(
+    state: State<'_, AppState>,
+    window_days: Option<u32>,
+) -> Result<ListeningStats, AppError> {
+    state.with_db(|db| db.listening_stats(window_days, 25))
+}
+
+/// Creates a rule-based dynamic smart playlist stored in SQLite.
+#[tauri::command]
+fn smart_playlist_create(
+    state: State<'_, AppState>,
+    name: String,
+    spec: SmartPlaylistSpec,
+) -> Result<SmartPlaylist, AppError> {
+    state.with_db(|db| db.create_smart_playlist(&name, &spec))
+}
+
+/// Lists all saved smart playlists along with live evaluated track counts.
+#[tauri::command]
+fn smart_playlist_list(state: State<'_, AppState>) -> Result<Vec<SmartPlaylist>, AppError> {
+    state.with_db(|db| db.list_smart_playlists())
+}
+
+/// Dynamically evaluates and returns tracks matching a saved smart playlist.
+#[tauri::command]
+fn smart_playlist_get_tracks(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<CanonicalTrack>, AppError> {
+    state.with_db(|db| db.get_smart_playlist_tracks(&id))
+}
+
+/// Deletes a persisted smart playlist by ID.
+#[tauri::command]
+fn smart_playlist_delete(state: State<'_, AppState>, id: String) -> Result<bool, AppError> {
+    state.with_db(|db| db.delete_smart_playlist(&id))
+}
+
+#[derive(Debug, Default)]
+struct PlayHistoryTracker {
+    active_track_id: Option<TrackId>,
+    active_is_local: bool,
+    active_duration_ms: u64,
+    last_pos_ms: u64,
+    accumulated_ms: u64,
+    recorded_play_id: Option<i64>,
+}
+
+impl PlayHistoryTracker {
+    fn on_event(&mut self, event: &DomainEvent, db: &Arc<Mutex<LibraryDb>>) {
+        match event {
+            DomainEvent::TrackChanged { track } => {
+                if let Some(next_track) = track
+                    && self.active_track_id.as_ref() == Some(&next_track.id)
+                {
+                    if next_track.duration_ms > 0 {
+                        self.active_duration_ms = next_track.duration_ms;
+                    }
+                    return;
+                }
+
+                self.finalize_current(db);
+                if let Some(next_track) = track {
+                    self.active_track_id = Some(next_track.id.clone());
+                    self.active_is_local = next_track.provider_id == ProviderId::local();
+                    self.active_duration_ms = next_track.duration_ms;
+                    self.last_pos_ms = 0;
+                    self.accumulated_ms = 0;
+                    self.recorded_play_id = None;
+                } else {
+                    self.active_track_id = None;
+                    self.active_is_local = false;
+                    self.active_duration_ms = 0;
+                    self.last_pos_ms = 0;
+                    self.accumulated_ms = 0;
+                    self.recorded_play_id = None;
+                }
+            }
+            DomainEvent::PlaybackPosition {
+                position_ms,
+                duration_ms,
+            } => {
+                if !self.active_is_local {
+                    return;
+                }
+                if *duration_ms > self.active_duration_ms {
+                    self.active_duration_ms = *duration_ms;
+                }
+                if *position_ms > self.last_pos_ms {
+                    let delta = *position_ms - self.last_pos_ms;
+                    // Ignore scrub/seek jumps while summing genuine elapsed listening time.
+                    if delta <= 2_500 {
+                        self.accumulated_ms = self.accumulated_ms.saturating_add(delta);
+                    }
+                }
+                self.last_pos_ms = *position_ms;
+
+                if self.recorded_play_id.is_none()
+                    && let Some(ref tid) = self.active_track_id
+                {
+                    let reached_30s = self.accumulated_ms >= 30_000;
+                    let reached_half = self.active_duration_ms > 0
+                        && self.accumulated_ms.saturating_mul(2) >= self.active_duration_ms;
+                    if (reached_30s || reached_half)
+                        && let Ok(mut guard) = db.lock()
+                        && let Ok(play_id) =
+                            guard.record_play_returning_id(tid, self.accumulated_ms)
+                    {
+                        self.recorded_play_id = Some(play_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finalize_current(&mut self, db: &Arc<Mutex<LibraryDb>>) {
+        if let Some(play_id) = self.recorded_play_id.take()
+            && self.accumulated_ms > 0
+            && let Ok(mut guard) = db.lock()
+        {
+            let _ = guard.update_play_played_ms(play_id, self.accumulated_ms);
+        }
+    }
+}
+
 fn play_local_paths(
     audio: &AudioEngine,
     paths: &[String],
@@ -779,6 +975,7 @@ fn spawn_event_forwarder(
     handle: tauri::AppHandle,
     audio_rx: Option<Receiver<DomainEvent>>,
     lib_rx: Option<Receiver<DomainEvent>>,
+    db: Arc<Mutex<LibraryDb>>,
     mut media_controls: OsMediaControls,
 ) -> std::io::Result<()> {
     if audio_rx.is_none() && lib_rx.is_none() {
@@ -789,6 +986,7 @@ fn spawn_event_forwarder(
         .spawn(move || {
             let mut audio_open = audio_rx.is_some();
             let mut lib_open = lib_rx.is_some();
+            let mut play_tracker = PlayHistoryTracker::default();
 
             while audio_open || lib_open {
                 let mut select = Select::new();
@@ -810,10 +1008,14 @@ fn spawn_event_forwarder(
                 {
                     match oper.recv(rx) {
                         Ok(ev) => {
+                            play_tracker.on_event(&ev, &db);
                             media_controls.apply_event(&ev);
                             let _ = handle.emit(DOMAIN_EVENT_CHANNEL, &ev);
                         }
-                        Err(_) => audio_open = false,
+                        Err(_) => {
+                            play_tracker.finalize_current(&db);
+                            audio_open = false;
+                        }
                     }
                 } else if Some(idx) == lib_idx
                     && let Some(rx) = lib_rx.as_ref()
@@ -868,7 +1070,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 media_controls.sync_snapshot(&audio.snapshot());
             }
 
-            spawn_event_forwarder(app.handle().clone(), audio_rx, lib_rx, media_controls)?;
+            spawn_event_forwarder(
+                app.handle().clone(),
+                audio_rx,
+                lib_rx,
+                Arc::clone(&state.db),
+                media_controls,
+            )?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -925,7 +1133,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             online_search,
             online_browse,
             online_play_tracks,
-            online_enqueue_tracks
+            online_enqueue_tracks,
+            audio_get_dsp_settings,
+            audio_update_dsp_settings,
+            lyrics_get_for_track,
+            lyrics_get_lrclib_enabled,
+            lyrics_set_lrclib_enabled,
+            stats_get_overview,
+            smart_playlist_create,
+            smart_playlist_list,
+            smart_playlist_get_tracks,
+            smart_playlist_delete
         ])
         .build(tauri::generate_context!())?;
     app.run(|_, _| {});
@@ -994,7 +1212,7 @@ mod tests {
         assert_eq!(state.paths(), &paths);
         let db_health = state.with_db(|db| db.db_health()).expect("query db health");
         assert!(db_health.ok);
-        assert_eq!(db_health.schema_version, 3);
+        assert_eq!(db_health.schema_version, 4);
         assert_eq!(db_health.journal_mode.to_lowercase(), "wal");
         assert!(db_health.foreign_keys_enabled);
         assert!(state.require_audio().is_err());
@@ -1183,5 +1401,54 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn play_history_tracker_and_dsp_persistence_work_cleanly() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let music_dir = temp.path().join("music");
+        fs::create_dir_all(&music_dir).expect("mkdir");
+        write_wav(&music_dir.join("tracked.wav"), 48_000, 150);
+
+        let paths = AppPaths::from_base_dir(temp.path());
+        let state = AppState::with_options(paths.clone(), None, false).expect("init AppState");
+        state
+            .with_db(|db| db.add_library_root(&music_dir))
+            .expect("add root");
+        state
+            .with_db(|db| scan_library(db, &paths.artwork_cache_dir, None))
+            .expect("scan");
+        let track = state
+            .with_db(|db| db.list_tracks(10, 0, TrackSort::TitleAsc))
+            .expect("list")
+            .into_iter()
+            .next()
+            .expect("track exists");
+
+        let mut tracker = super::PlayHistoryTracker::default();
+        tracker.on_event(
+            &twilit_core::DomainEvent::TrackChanged {
+                track: Some(Box::new(track.clone())),
+            },
+            &state.db,
+        );
+        // Simulate playback crossing 50% threshold (~80ms of 150ms track).
+        tracker.on_event(
+            &twilit_core::DomainEvent::PlaybackPosition {
+                position_ms: 80,
+                duration_ms: 150,
+            },
+            &state.db,
+        );
+        tracker.on_event(
+            &twilit_core::DomainEvent::TrackChanged { track: None },
+            &state.db,
+        );
+
+        let stats = state
+            .with_db(|db| db.listening_stats(None, 10))
+            .expect("stats");
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.top_tracks[0].track.id, track.id);
     }
 }

@@ -1,6 +1,6 @@
 //! Canonical domain models shared across audio, library, providers, CLI, and desktop IPC.
 
-use crate::{AlbumId, ArtistId, PlaylistId, ProviderId, TrackId};
+use crate::{AlbumId, ArtistId, PlaylistId, ProviderId, ReplayGainInfo, TrackId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -82,7 +82,7 @@ impl FromStr for AudioFormat {
 }
 
 /// Canonical track metadata model independent of storage or provider source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CanonicalTrack {
@@ -107,6 +107,8 @@ pub struct CanonicalTrack {
     pub is_liked: bool,
     pub added_at_unix: i64,
     pub updated_at_unix: i64,
+    #[serde(default)]
+    pub replay_gain: Option<ReplayGainInfo>,
 }
 
 /// Summary representation of an indexed or remote album.
@@ -148,7 +150,7 @@ pub struct Playlist {
 }
 
 /// An ordered entry in the active playback queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct QueueItem {
@@ -176,6 +178,12 @@ impl QueueItem {
             track,
             added_by_user,
         }
+    }
+
+    /// Returns stored ReplayGain tags for this queued item when present.
+    #[must_use]
+    pub const fn replay_gain(&self) -> Option<ReplayGainInfo> {
+        self.track.replay_gain
     }
 }
 

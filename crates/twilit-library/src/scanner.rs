@@ -346,6 +346,7 @@ fn parse_discovered_file(
         is_liked: false,
         added_at_unix: now_unix,
         updated_at_unix: now_unix,
+        replay_gain: meta.replay_gain,
     };
 
     ScanWorkOutcome::Upsert {

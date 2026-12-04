@@ -212,6 +212,7 @@ mod tests {
             is_liked: false,
             added_at_unix: 10,
             updated_at_unix: 10,
+            replay_gain: None,
         };
         db.upsert_track(&track).expect("upsert track");
 

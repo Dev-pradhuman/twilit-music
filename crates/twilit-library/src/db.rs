@@ -14,18 +14,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ts_rs::TS;
 use twilit_core::{
-    AlbumId, AlbumSummary, ArtistId, ArtistSummary, AudioFormat, CanonicalTrack, Playlist,
-    PlaylistId, ProviderId, ProviderKind, TrackId,
+    AlbumId, AlbumSummary, ArtistId, ArtistSummary, AudioDspSettings, AudioFormat, CanonicalTrack,
+    Playlist, PlaylistId, ProviderId, ProviderKind, ReplayGainInfo, TrackId,
 };
 
 static PLAYLIST_SEQ: AtomicU64 = AtomicU64::new(0);
+const DSP_SETTINGS_KEY: &str = "audio.dsp_settings";
+const LRCLIB_ENABLED_KEY: &str = "lyrics.lrclib_enabled";
 
-const TRACK_COLUMNS: &str = "
+pub(crate) const TRACK_COLUMNS: &str = "
     t.id, t.provider_id, t.external_id, t.title, t.artist, t.album,
     t.album_artist, t.track_number, t.disc_number, t.duration_ms,
     t.genre, t.year, t.file_path, t.file_size, t.bitrate_kbps,
     t.sample_rate_hz, t.format, t.added_at_unix, t.updated_at_unix,
-    t.artwork_hash, t.is_liked
+    t.artwork_hash, t.is_liked,
+    t.replaygain_track_db, t.replaygain_track_peak,
+    t.replaygain_album_db, t.replaygain_album_peak
 ";
 
 /// SQLite health and schema diagnostic snapshot exposed over CLI and desktop IPC.
@@ -67,7 +71,7 @@ pub enum TrackSort {
 }
 
 /// Recorded local playback history item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PlayHistoryEntry {
@@ -874,6 +878,39 @@ impl LibraryDb {
 
     /// Records a playback event into `play_history`.
     pub fn record_play(&mut self, track_id: &TrackId, played_ms: u64) -> Result<(), LibraryError> {
+        let _ = self.record_play_returning_id(track_id, played_ms)?;
+        Ok(())
+    }
+
+    /// Records a playback event into `play_history` and returns the inserted row ID.
+    pub fn record_play_returning_id(
+        &mut self,
+        track_id: &TrackId,
+        played_ms: u64,
+    ) -> Result<i64, LibraryError> {
+        self.record_play_at(track_id, unix_now_secs(), played_ms)
+    }
+
+    /// Updates the played duration on an existing `play_history` row.
+    pub fn update_play_played_ms(
+        &mut self,
+        play_id: i64,
+        played_ms: u64,
+    ) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "UPDATE play_history SET played_ms = ?2 WHERE id = ?1",
+            params![play_id, i64::try_from(played_ms).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
+    /// Inserts a playback event at an explicit UNIX timestamp (`play_history`) and returns its ID.
+    pub fn record_play_at(
+        &mut self,
+        track_id: &TrackId,
+        played_at_unix: i64,
+        played_ms: u64,
+    ) -> Result<i64, LibraryError> {
         let track_exists: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM tracks WHERE id = ?1",
             params![track_id.as_str()],
@@ -891,11 +928,11 @@ impl LibraryDb {
              VALUES (?1, ?2, ?3)",
             params![
                 track_id.as_str(),
-                unix_now_secs(),
+                played_at_unix,
                 i64::try_from(played_ms).unwrap_or(i64::MAX)
             ],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Returns recently played tracks ordered newest-first.
@@ -1002,6 +1039,94 @@ impl LibraryDb {
         )?;
         Ok(changed > 0)
     }
+
+    /// Reads an arbitrary setting from `app_settings`.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, LibraryError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Persists an arbitrary setting key/value pair into `app_settings`.
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), LibraryError> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at_unix)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_unix = excluded.updated_at_unix",
+            params![key, value, unix_now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Loads persisted `AudioDspSettings`, falling back cleanly to `Default`.
+    pub fn get_audio_dsp_settings(&self) -> Result<AudioDspSettings, LibraryError> {
+        let Some(raw) = self.get_setting(DSP_SETTINGS_KEY)? else {
+            return Ok(AudioDspSettings::default());
+        };
+        let parsed: AudioDspSettings = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(parsed.sanitized())
+    }
+
+    /// Persists sanitized `AudioDspSettings` into SQLite `app_settings`.
+    pub fn set_audio_dsp_settings(
+        &mut self,
+        settings: &AudioDspSettings,
+    ) -> Result<AudioDspSettings, LibraryError> {
+        let clean = settings.sanitized();
+        let json = serde_json::to_string(&clean).map_err(|err| {
+            LibraryError::InvalidInput(format!("failed to serialize DSP settings: {err}"))
+        })?;
+        self.set_setting(DSP_SETTINGS_KEY, &json)?;
+        Ok(clean)
+    }
+
+    /// Returns whether opt-in online LRCLIB lookup is enabled (`false` by default).
+    pub fn is_lrclib_enabled(&self) -> Result<bool, LibraryError> {
+        Ok(self
+            .get_setting(LRCLIB_ENABLED_KEY)?
+            .is_some_and(|v| v == "true" || v == "1"))
+    }
+
+    /// Persists opt-in online LRCLIB toggle into SQLite `app_settings`.
+    pub fn set_lrclib_enabled(&mut self, enabled: bool) -> Result<bool, LibraryError> {
+        self.set_setting(LRCLIB_ENABLED_KEY, if enabled { "true" } else { "false" })?;
+        Ok(enabled)
+    }
+
+    pub(crate) const fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+pub(crate) fn collect_mapped_rows<T, F>(
+    rows: rusqlite::MappedRows<'_, F>,
+) -> Result<Vec<T>, LibraryError>
+where
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    collect_rows(rows)
+}
+
+pub(crate) fn map_track_row(row: &Row<'_>) -> rusqlite::Result<CanonicalTrack> {
+    row_to_track(row)
+}
+
+pub(crate) fn map_track_row_offset(
+    row: &Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<CanonicalTrack> {
+    row_to_track_offset(row, offset)
+}
+
+pub(crate) fn current_unix_secs() -> i64 {
+    unix_now_secs()
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), LibraryError> {
@@ -1110,6 +1235,16 @@ fn upsert_track_in_tx(
         track.updated_at_unix,
     )?;
 
+    let (rg_track_db, rg_track_peak, rg_album_db, rg_album_peak) = match track.replay_gain {
+        Some(rg) => (
+            rg.track_gain_db.map(f64::from),
+            rg.track_peak.map(f64::from),
+            rg.album_gain_db.map(f64::from),
+            rg.album_peak.map(f64::from),
+        ),
+        None => (None, None, None, None),
+    };
+
     tx.execute(
         "INSERT INTO tracks (
             id, provider_id, external_id, album_id, artist_id,
@@ -1117,37 +1252,44 @@ fn upsert_track_in_tx(
             disc_number, duration_ms, genre, year, file_path,
             file_size, bitrate_kbps, sample_rate_hz, format,
             added_at_unix, updated_at_unix,
-            file_mtime_unix, artwork_hash, is_liked, liked_at_unix
+            file_mtime_unix, artwork_hash, is_liked, liked_at_unix,
+            replaygain_track_db, replaygain_track_peak,
+            replaygain_album_db, replaygain_album_peak
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14, ?15,
             ?16, ?17, ?18, ?19,
             ?20, ?21,
-            ?22, ?23, ?24, NULL
+            ?22, ?23, ?24, NULL,
+            ?25, ?26, ?27, ?28
         )
         ON CONFLICT(id) DO UPDATE SET
-            provider_id     = excluded.provider_id,
-            external_id     = excluded.external_id,
-            album_id        = excluded.album_id,
-            artist_id       = excluded.artist_id,
-            title           = excluded.title,
-            artist          = excluded.artist,
-            album           = excluded.album,
-            album_artist    = excluded.album_artist,
-            track_number    = excluded.track_number,
-            disc_number     = excluded.disc_number,
-            duration_ms     = excluded.duration_ms,
-            genre           = excluded.genre,
-            year            = excluded.year,
-            file_path       = excluded.file_path,
-            file_size       = excluded.file_size,
-            bitrate_kbps    = excluded.bitrate_kbps,
-            sample_rate_hz  = excluded.sample_rate_hz,
-            format          = excluded.format,
-            updated_at_unix = excluded.updated_at_unix,
-            file_mtime_unix = excluded.file_mtime_unix,
-            artwork_hash    = excluded.artwork_hash",
+            provider_id           = excluded.provider_id,
+            external_id           = excluded.external_id,
+            album_id              = excluded.album_id,
+            artist_id             = excluded.artist_id,
+            title                 = excluded.title,
+            artist                = excluded.artist,
+            album                 = excluded.album,
+            album_artist          = excluded.album_artist,
+            track_number          = excluded.track_number,
+            disc_number           = excluded.disc_number,
+            duration_ms           = excluded.duration_ms,
+            genre                 = excluded.genre,
+            year                  = excluded.year,
+            file_path             = excluded.file_path,
+            file_size             = excluded.file_size,
+            bitrate_kbps          = excluded.bitrate_kbps,
+            sample_rate_hz        = excluded.sample_rate_hz,
+            format                = excluded.format,
+            updated_at_unix       = excluded.updated_at_unix,
+            file_mtime_unix       = excluded.file_mtime_unix,
+            artwork_hash          = excluded.artwork_hash,
+            replaygain_track_db   = excluded.replaygain_track_db,
+            replaygain_track_peak = excluded.replaygain_track_peak,
+            replaygain_album_db   = excluded.replaygain_album_db,
+            replaygain_album_peak = excluded.replaygain_album_peak",
         params![
             track.id.as_str(),
             track.provider_id.as_str(),
@@ -1173,6 +1315,10 @@ fn upsert_track_in_tx(
             file_mtime_unix,
             track.artwork_hash,
             if track.is_liked { 1_i64 } else { 0_i64 },
+            rg_track_db,
+            rg_track_peak,
+            rg_album_db,
+            rg_album_peak,
         ],
     )?;
 
@@ -1341,6 +1487,25 @@ fn row_to_track_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<Canonic
     let format = AudioFormat::from_str(&format_raw).unwrap_or(AudioFormat::Unknown);
     let liked_i64: i64 = row.get(offset + 20)?;
 
+    let track_gain_db = row.get::<_, Option<f64>>(offset + 21)?.map(|v| v as f32);
+    let track_peak = row.get::<_, Option<f64>>(offset + 22)?.map(|v| v as f32);
+    let album_gain_db = row.get::<_, Option<f64>>(offset + 23)?.map(|v| v as f32);
+    let album_peak = row.get::<_, Option<f64>>(offset + 24)?.map(|v| v as f32);
+    let replay_gain = if track_gain_db.is_some()
+        || track_peak.is_some()
+        || album_gain_db.is_some()
+        || album_peak.is_some()
+    {
+        Some(ReplayGainInfo {
+            track_gain_db,
+            track_peak,
+            album_gain_db,
+            album_peak,
+        })
+    } else {
+        None
+    };
+
     Ok(CanonicalTrack {
         id: TrackId(row.get(offset)?),
         provider_id: ProviderId(row.get(offset + 1)?),
@@ -1377,5 +1542,6 @@ fn row_to_track_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<Canonic
         is_liked: liked_i64 != 0,
         added_at_unix: row.get(offset + 17)?,
         updated_at_unix: row.get(offset + 18)?,
+        replay_gain,
     })
 }

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { CanonicalTrack, DomainEvent, ProviderStatus } from "../bindings";
+import type {
+  AudioDspSettings,
+  CanonicalTrack,
+  DomainEvent,
+  LyricLine,
+  ProviderStatus,
+} from "../bindings";
 import {
   formatDurationMs,
   formatTotalDuration,
@@ -7,6 +13,7 @@ import {
   nextRepeatMode,
   normalizeSearchQuery,
 } from "../lib/format";
+import { findActiveLyricIndex } from "../lib/lyrics";
 import {
   applyDomainEvent,
   createInitialUiState,
@@ -36,6 +43,7 @@ function sampleTrack(id: string, title: string): CanonicalTrack {
     isLiked: false,
     addedAtUnix: 1_700_000_000,
     updatedAtUnix: 1_700_000_000,
+    replayGain: null,
   };
 }
 
@@ -162,6 +170,52 @@ describe("DomainEvent reducer", () => {
     });
     expect(state.onlineTracks).toHaveLength(1);
     expect(state.onlineQuery).toBe("pulse");
+  });
+
+  it("updates DSP settings, toggles Lyrics/Queue exclusivity, and syncs LRCLIB state", () => {
+    let state = createInitialUiState();
+    const dsp: AudioDspSettings = {
+      eq: {
+        enabled: true,
+        preampDb: -1.5,
+        bandsDb: [4, 3, 2, 0, 0, 1, 2, 1, 0, 0],
+      },
+      replayGain: "album",
+      crossfadeMs: 4000,
+    };
+    state = applyDomainEvent(state, {
+      type: "dspSettingsUpdated",
+      payload: { settings: dsp },
+    });
+    expect(state.dspSettings.eq.enabled).toBe(true);
+    expect(state.dspSettings.replayGain).toBe("album");
+    expect(state.dspSettings.crossfadeMs).toBe(4000);
+
+    state = twilitUiReducer(state, { type: "toggleQueue", open: true });
+    expect(state.queueOpen).toBe(true);
+    state = twilitUiReducer(state, { type: "toggleLyrics", open: true });
+    expect(state.lyricsOpen).toBe(true);
+    expect(state.queueOpen).toBe(false);
+
+    expect(state.lrclibEnabled).toBe(false);
+    state = twilitUiReducer(state, { type: "setLrclibEnabled", enabled: true });
+    expect(state.lrclibEnabled).toBe(true);
+  });
+});
+
+describe("Synced LRC active line lookup", () => {
+  it("finds active lyric line from timestampMs and returns -1 when unsynced or before intro", () => {
+    const lines: LyricLine[] = [
+      { timestampMs: 1_500, text: "First verse" },
+      { timestampMs: 5_000, text: "Pre-chorus" },
+      { timestampMs: 12_250, text: "Chorus" },
+    ];
+    expect(findActiveLyricIndex(lines, 500, true)).toBe(-1);
+    expect(findActiveLyricIndex(lines, 1_500, true)).toBe(0);
+    expect(findActiveLyricIndex(lines, 4_999, true)).toBe(0);
+    expect(findActiveLyricIndex(lines, 5_000, true)).toBe(1);
+    expect(findActiveLyricIndex(lines, 99_000, true)).toBe(2);
+    expect(findActiveLyricIndex(lines, 5_000, false)).toBe(-1);
   });
 });
 

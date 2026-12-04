@@ -201,7 +201,8 @@ fn format_domain_event(event: &DomainEvent) -> Option<String> {
         )),
         DomainEvent::QueueUpdated { .. }
         | DomainEvent::LibraryScanProgress { .. }
-        | DomainEvent::LibraryUpdated { .. } => None,
+        | DomainEvent::LibraryUpdated { .. }
+        | DomainEvent::DspSettingsUpdated { .. } => None,
     }
 }
 
@@ -535,7 +536,7 @@ mod tests {
         let output = run([]).expect("default run succeeds");
         assert!(output.contains("twilit-music core"));
         assert!(output.contains("status: ok"));
-        assert!(output.contains("sqlite ok=true schema_v3"));
+        assert!(output.contains("sqlite ok=true schema_v4"));
 
         let providers_out = run(["providers".to_owned()]).expect("providers command succeeds");
         assert!(providers_out.contains("provider=local kind=local enabled=true network=false"));
@@ -551,7 +552,7 @@ mod tests {
         let db_file = temp.path().join("cli_test.db");
         let health = verify_db(Some(&db_file)).expect("file-backed db check");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 3);
+        assert_eq!(health.schema_version, 4);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
     }

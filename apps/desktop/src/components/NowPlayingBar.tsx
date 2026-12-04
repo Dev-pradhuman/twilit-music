@@ -2,6 +2,7 @@ import { useState, type ChangeEvent } from "react";
 import {
   Heart,
   ListMusic,
+  MicVocal,
   Pause,
   Play,
   Repeat,
@@ -9,6 +10,7 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -39,6 +41,10 @@ export function NowPlayingBar() {
   const volumePct = snapshot.muted ? 0 : volumeSliderValue * 100;
   const isPlaying =
     snapshot.state === "playing" || snapshot.state === "buffering";
+  const dspActive =
+    state.dspSettings.eq.enabled ||
+    state.dspSettings.replayGain !== "off" ||
+    state.dspSettings.crossfadeMs > 0;
 
   function handleSeekChange(e: ChangeEvent<HTMLInputElement>) {
     const val = Number(e.target.value);
@@ -247,8 +253,40 @@ export function NowPlayingBar() {
         </div>
       </div>
 
-      {/* Right: Queue drawer toggle & perceptual volume */}
-      <div className="flex w-[28%] items-center justify-end gap-3">
+      {/* Right: EQ, Lyrics, Queue toggles & perceptual volume */}
+      <div className="flex w-[28%] items-center justify-end gap-2">
+        <button
+          type="button"
+          aria-label="Open EQ and Audio DSP settings"
+          title="Audio & 10-Band EQ"
+          onClick={() => {
+            actions.toggleDspModal(true);
+          }}
+          className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+            state.dspModalOpen || dspActive
+              ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/30"
+              : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+          }`}
+        >
+          <SlidersHorizontal className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          aria-label="Toggle lyrics drawer"
+          title="Synced Lyrics"
+          onClick={() => {
+            actions.toggleLyrics();
+          }}
+          className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+            state.lyricsOpen
+              ? "bg-violet-500/20 text-violet-300 ring-1 ring-violet-400/30"
+              : "text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+          }`}
+        >
+          <MicVocal className="h-4 w-4" />
+        </button>
+
         <button
           type="button"
           aria-label="Toggle queue drawer"

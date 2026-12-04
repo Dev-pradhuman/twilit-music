@@ -1,6 +1,6 @@
 //! Canonical domain events pushed from the Rust coordinator to thin UI listeners.
 
-use crate::{AppError, CanonicalTrack, PlaybackState, QueueItem};
+use crate::{AppError, AudioDspSettings, CanonicalTrack, PlaybackState, QueueItem};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -37,6 +37,8 @@ pub enum DomainEvent {
         updated: u32,
         removed: u32,
     },
+    /// Active audio DSP configuration changed (EQ, ReplayGain, crossfade).
+    DspSettingsUpdated { settings: AudioDspSettings },
     /// Structured error notification raised outside a direct request/response call.
     ErrorOccurred { error: AppError },
 }

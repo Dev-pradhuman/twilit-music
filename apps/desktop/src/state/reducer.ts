@@ -1,15 +1,19 @@
 import type {
   AlbumSummary,
   ArtistSummary,
+  AudioDspSettings,
   CanonicalTrack,
   DbHealth,
   DomainEvent,
   LibraryRoot,
+  ListeningStats,
   PlaybackSnapshot,
   Playlist,
   ProviderStatus,
   QueueItem,
   ScanSummary,
+  SmartPlaylist,
+  TrackLyrics,
   TrackSort,
 } from "../bindings";
 import { formatIpcError } from "../lib/format";
@@ -22,6 +26,8 @@ export type NavView =
   | { kind: "artistDetail"; artist: ArtistSummary }
   | { kind: "liked" }
   | { kind: "playlist"; playlistId: string }
+  | { kind: "smartPlaylist"; smartPlaylistId: string }
+  | { kind: "stats" }
   | { kind: "folders" }
   | { kind: "explore" }
   | { kind: "settings" }
@@ -68,6 +74,19 @@ export interface TwilitUiState {
   lastScanSummary: ScanSummary | null;
   searchResults: SearchResultsState;
   queueOpen: boolean;
+  dspSettings: AudioDspSettings;
+  dspModalOpen: boolean;
+  lyricsOpen: boolean;
+  lyricsTrackId: string | null;
+  lyricsLoading: boolean;
+  lyrics: TrackLyrics | null;
+  lrclibEnabled: boolean;
+  statsWindowDays: number | null;
+  statsLoading: boolean;
+  stats: ListeningStats | null;
+  smartPlaylists: SmartPlaylist[];
+  smartPlaylistTracks: CanonicalTrack[];
+  smartBuilderOpen: boolean;
   libraryRevision: number;
   providers: ProviderStatus[];
   onlineProviderId: string | null;
@@ -78,6 +97,16 @@ export interface TwilitUiState {
   nextToastId: number;
   dbHealth: DbHealth | null;
 }
+
+export const INITIAL_DSP_SETTINGS: AudioDspSettings = {
+  eq: {
+    enabled: false,
+    preampDb: 0,
+    bandsDb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  replayGain: "off",
+  crossfadeMs: 0,
+};
 
 export const INITIAL_SNAPSHOT: PlaybackSnapshot = {
   state: "stopped",
@@ -124,6 +153,19 @@ export function createInitialUiState(): TwilitUiState {
       loading: false,
     },
     queueOpen: false,
+    dspSettings: INITIAL_DSP_SETTINGS,
+    dspModalOpen: false,
+    lyricsOpen: false,
+    lyricsTrackId: null,
+    lyricsLoading: false,
+    lyrics: null,
+    lrclibEnabled: false,
+    statsWindowDays: 30,
+    statsLoading: false,
+    stats: null,
+    smartPlaylists: [],
+    smartPlaylistTracks: [],
+    smartBuilderOpen: false,
     libraryRevision: 0,
     providers: [],
     onlineProviderId: null,
@@ -161,6 +203,18 @@ export type UiAction =
       artists: ArtistSummary[];
     }
   | { type: "toggleQueue"; open?: boolean }
+  | { type: "toggleDspModal"; open?: boolean }
+  | { type: "toggleLyrics"; open?: boolean }
+  | { type: "setDspSettings"; settings: AudioDspSettings }
+  | { type: "setLrclibEnabled"; enabled: boolean }
+  | { type: "setLyricsLoading"; trackId: string | null }
+  | { type: "setLyrics"; trackId: string | null; lyrics: TrackLyrics | null }
+  | { type: "setStatsWindowDays"; windowDays: number | null }
+  | { type: "setStatsLoading"; loading: boolean }
+  | { type: "setStats"; stats: ListeningStats }
+  | { type: "setSmartPlaylists"; playlists: SmartPlaylist[] }
+  | { type: "setSmartPlaylistTracks"; tracks: CanonicalTrack[] }
+  | { type: "toggleSmartBuilder"; open?: boolean }
   | { type: "bumpLibraryRevision" }
   | { type: "setProviders"; providers: ProviderStatus[] }
   | { type: "upsertProvider"; provider: ProviderStatus }
@@ -266,6 +320,12 @@ export function applyDomainEvent(
         libraryRevision: state.libraryRevision + 1,
       };
 
+    case "dspSettingsUpdated":
+      return {
+        ...state,
+        dspSettings: event.payload.settings,
+      };
+
     case "errorOccurred": {
       const toastId = state.nextToastId;
       return {
@@ -363,10 +423,62 @@ export function twilitUiReducer(
           loading: false,
         },
       };
-    case "toggleQueue":
+    case "toggleQueue": {
+      const nextOpen = action.open ?? !state.queueOpen;
       return {
         ...state,
-        queueOpen: action.open ?? !state.queueOpen,
+        queueOpen: nextOpen,
+        lyricsOpen: nextOpen ? false : state.lyricsOpen,
+      };
+    }
+    case "toggleDspModal":
+      return {
+        ...state,
+        dspModalOpen: action.open ?? !state.dspModalOpen,
+      };
+    case "toggleLyrics": {
+      const nextOpen = action.open ?? !state.lyricsOpen;
+      return {
+        ...state,
+        lyricsOpen: nextOpen,
+        queueOpen: nextOpen ? false : state.queueOpen,
+      };
+    }
+    case "setDspSettings":
+      return { ...state, dspSettings: action.settings };
+    case "setLrclibEnabled":
+      return { ...state, lrclibEnabled: action.enabled };
+    case "setLyricsLoading":
+      return {
+        ...state,
+        lyricsTrackId: action.trackId,
+        lyricsLoading: action.trackId !== null,
+        lyrics: action.trackId === null ? null : state.lyrics,
+      };
+    case "setLyrics":
+      if (action.trackId !== state.lyricsTrackId && action.trackId !== null) {
+        return state;
+      }
+      return {
+        ...state,
+        lyricsTrackId: action.trackId,
+        lyrics: action.lyrics,
+        lyricsLoading: false,
+      };
+    case "setStatsWindowDays":
+      return { ...state, statsWindowDays: action.windowDays };
+    case "setStatsLoading":
+      return { ...state, statsLoading: action.loading };
+    case "setStats":
+      return { ...state, stats: action.stats, statsLoading: false };
+    case "setSmartPlaylists":
+      return { ...state, smartPlaylists: action.playlists };
+    case "setSmartPlaylistTracks":
+      return { ...state, smartPlaylistTracks: action.tracks };
+    case "toggleSmartBuilder":
+      return {
+        ...state,
+        smartBuilderOpen: action.open ?? !state.smartBuilderOpen,
       };
     case "bumpLibraryRevision":
       return {

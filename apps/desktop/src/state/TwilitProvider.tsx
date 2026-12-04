@@ -48,25 +48,42 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
   const refreshPrimaryLists = useCallback(async () => {
     const current = stateRef.current;
     try {
-      const [tracks, albums, artists, liked, playlists, roots, dbHealth, providers] =
-        await Promise.all([
-          twilitIpc.libraryListTracks(LIBRARY_PAGE_LIMIT, 0, current.sort),
-          twilitIpc.libraryListAlbums(LIBRARY_PAGE_LIMIT, 0),
-          twilitIpc.libraryListArtists(LIBRARY_PAGE_LIMIT, 0),
-          twilitIpc.libraryListLiked(LIBRARY_PAGE_LIMIT, 0),
-          twilitIpc.playlistList(),
-          twilitIpc.libraryListRoots(),
-          twilitIpc.dbHealthCheck(),
-          twilitIpc.providersList(),
-        ]);
+      const [
+        tracks,
+        albums,
+        artists,
+        liked,
+        playlists,
+        smartPlaylists,
+        roots,
+        dbHealth,
+        providers,
+        dspSettings,
+        lrclibEnabled,
+      ] = await Promise.all([
+        twilitIpc.libraryListTracks(LIBRARY_PAGE_LIMIT, 0, current.sort),
+        twilitIpc.libraryListAlbums(LIBRARY_PAGE_LIMIT, 0),
+        twilitIpc.libraryListArtists(LIBRARY_PAGE_LIMIT, 0),
+        twilitIpc.libraryListLiked(LIBRARY_PAGE_LIMIT, 0),
+        twilitIpc.playlistList(),
+        twilitIpc.smartPlaylistList(),
+        twilitIpc.libraryListRoots(),
+        twilitIpc.dbHealthCheck(),
+        twilitIpc.providersList(),
+        twilitIpc.audioGetDspSettings(),
+        twilitIpc.lyricsGetLrclibEnabled(),
+      ]);
 
       dispatch({ type: "setTracks", tracks });
       dispatch({ type: "setAlbums", albums });
       dispatch({ type: "setArtists", artists });
       dispatch({ type: "setLikedTracks", tracks: liked });
       dispatch({ type: "setPlaylists", playlists });
+      dispatch({ type: "setSmartPlaylists", playlists: smartPlaylists });
       dispatch({ type: "setRoots", roots });
       dispatch({ type: "setProviders", providers });
+      dispatch({ type: "setDspSettings", settings: dspSettings });
+      dispatch({ type: "setLrclibEnabled", enabled: lrclibEnabled });
 
       const snap = await twilitIpc.audioSnapshot();
       const queue = await twilitIpc.audioQueue();
@@ -87,6 +104,11 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           current.nav.artist.id,
         );
         dispatch({ type: "setArtistTracks", tracks: arTracks });
+      } else if (current.nav.kind === "smartPlaylist") {
+        const spTracks = await twilitIpc.smartPlaylistGetTracks(
+          current.nav.smartPlaylistId,
+        );
+        dispatch({ type: "setSmartPlaylistTracks", tracks: spTracks });
       }
     } catch (err: unknown) {
       reportError(err);
@@ -153,9 +175,25 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           if (!cancelled) {
             dispatch({ type: "setPlaylistTracks", tracks });
           }
+        } else if (nav.kind === "smartPlaylist") {
+          const tracks = await twilitIpc.smartPlaylistGetTracks(
+            nav.smartPlaylistId,
+          );
+          if (!cancelled) {
+            dispatch({ type: "setSmartPlaylistTracks", tracks });
+          }
+        } else if (nav.kind === "stats") {
+          dispatch({ type: "setStatsLoading", loading: true });
+          const overview = await twilitIpc.statsGetOverview(
+            stateRef.current.statsWindowDays,
+          );
+          if (!cancelled) {
+            dispatch({ type: "setStats", stats: overview });
+          }
         }
       } catch (err: unknown) {
         if (!cancelled) {
+          dispatch({ type: "setStatsLoading", loading: false });
           reportError(err);
         }
       }
@@ -165,7 +203,45 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [state.nav, state.libraryRevision, reportError]);
+  }, [
+    state.nav,
+    state.libraryRevision,
+    state.statsWindowDays,
+    reportError,
+  ]);
+
+  const currentTrackId = state.snapshot.currentTrack?.id ?? null;
+
+  useEffect(() => {
+    if (!state.lyricsOpen) {
+      return;
+    }
+    let cancelled = false;
+
+    async function loadLyrics() {
+      if (currentTrackId === null) {
+        dispatch({ type: "setLyrics", trackId: null, lyrics: null });
+        return;
+      }
+      dispatch({ type: "setLyricsLoading", trackId: currentTrackId });
+      try {
+        const res = await twilitIpc.lyricsGetForTrack(currentTrackId);
+        if (!cancelled) {
+          dispatch({ type: "setLyrics", trackId: currentTrackId, lyrics: res });
+        }
+      } catch (err: unknown) {
+        if (!cancelled) {
+          dispatch({ type: "setLyrics", trackId: currentTrackId, lyrics: null });
+          reportError(err);
+        }
+      }
+    }
+
+    void loadLyrics();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.lyricsOpen, currentTrackId, state.lrclibEnabled, reportError]);
 
   useEffect(() => {
     if (state.toast === null) {
@@ -232,6 +308,24 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       toggleQueue(openFlag) {
         dispatch({
           type: "toggleQueue",
+          ...(openFlag !== undefined ? { open: openFlag } : {}),
+        });
+      },
+      toggleDspModal(openFlag) {
+        dispatch({
+          type: "toggleDspModal",
+          ...(openFlag !== undefined ? { open: openFlag } : {}),
+        });
+      },
+      toggleLyrics(openFlag) {
+        dispatch({
+          type: "toggleLyrics",
+          ...(openFlag !== undefined ? { open: openFlag } : {}),
+        });
+      },
+      toggleSmartBuilder(openFlag) {
+        dispatch({
+          type: "toggleSmartBuilder",
           ...(openFlag !== undefined ? { open: openFlag } : {}),
         });
       },
@@ -628,6 +722,86 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           dispatch({ type: "setOnlineTracks", tracks, query: clean });
         } catch (err: unknown) {
           dispatch({ type: "setOnlineLoading", loading: false });
+          reportError(err);
+        }
+      },
+      async updateDspSettings(settings) {
+        dispatch({ type: "setDspSettings", settings });
+        try {
+          const saved = await twilitIpc.audioUpdateDspSettings(settings);
+          dispatch({ type: "setDspSettings", settings: saved });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async setLrclibEnabled(enabled) {
+        try {
+          const saved = await twilitIpc.lyricsSetLrclibEnabled(enabled);
+          dispatch({ type: "setLrclibEnabled", enabled: saved });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: saved
+              ? "Online LRCLIB lyrics lookup enabled (cached locally)"
+              : "Online LRCLIB lyrics lookup disabled (100% offline)",
+          });
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async refreshTrackLyrics(trackId) {
+        dispatch({ type: "setLyricsLoading", trackId });
+        try {
+          const res = await twilitIpc.lyricsGetForTrack(trackId);
+          dispatch({ type: "setLyrics", trackId, lyrics: res });
+        } catch (err: unknown) {
+          dispatch({ type: "setLyrics", trackId, lyrics: null });
+          reportError(err);
+        }
+      },
+      setStatsWindowDays(windowDays) {
+        dispatch({ type: "setStatsWindowDays", windowDays });
+      },
+      async refreshStats(windowDays) {
+        dispatch({ type: "setStatsLoading", loading: true });
+        try {
+          const overview = await twilitIpc.statsGetOverview(windowDays);
+          dispatch({ type: "setStats", stats: overview });
+        } catch (err: unknown) {
+          dispatch({ type: "setStatsLoading", loading: false });
+          reportError(err);
+        }
+      },
+      async createSmartPlaylist(name, spec) {
+        const clean = name.trim();
+        if (clean.length === 0) {
+          return null;
+        }
+        try {
+          const created = await twilitIpc.smartPlaylistCreate(clean, spec);
+          dispatch({ type: "bumpLibraryRevision" });
+          dispatch({ type: "toggleSmartBuilder", open: false });
+          dispatch({
+            type: "setNav",
+            nav: { kind: "smartPlaylist", smartPlaylistId: created.id },
+          });
+          return created.id;
+        } catch (err: unknown) {
+          reportError(err);
+          return null;
+        }
+      },
+      async deleteSmartPlaylist(id) {
+        try {
+          await twilitIpc.smartPlaylistDelete(id);
+          if (
+            stateRef.current.nav.kind === "smartPlaylist" &&
+            stateRef.current.nav.smartPlaylistId === id
+          ) {
+            dispatch({ type: "setNav", nav: { kind: "songs" } });
+          }
+          dispatch({ type: "bumpLibraryRevision" });
+        } catch (err: unknown) {
           reportError(err);
         }
       },

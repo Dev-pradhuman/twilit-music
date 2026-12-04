@@ -1,17 +1,26 @@
 //! Core domain types, errors, OS path resolution, logging, and provider traits for `twilit-music`.
 
+pub mod dsp;
 pub mod error;
 pub mod event;
 pub mod id;
 pub mod logging;
+pub mod lyrics;
 pub mod model;
 pub mod paths;
 pub mod provider;
+pub mod smart_playlist;
+pub mod stats;
 
+pub use dsp::{
+    AudioDspSettings, EQ_BAND_COUNT, EQ_CENTER_FREQS_HZ, EQ_MAX_DB, EQ_MIN_DB, EqPreset,
+    EqSettings, MAX_CROSSFADE_MS, ReplayGainInfo, ReplayGainMode,
+};
 pub use error::{AppError, CoreError};
 pub use event::DomainEvent;
 pub use id::{AlbumId, ArtistId, PlaylistId, ProviderId, TrackId};
 pub use logging::init_tracing;
+pub use lyrics::{LyricLine, TrackLyrics};
 pub use model::{
     AlbumSummary, ArtistSummary, AudioFormat, CanonicalTrack, HealthStatus, PlaybackSnapshot,
     PlaybackState, Playlist, QueueItem, RepeatMode,
@@ -21,6 +30,8 @@ pub use provider::{
     AudiusConfig, LocalFileStreamResolver, MusicProvider, ProviderCapabilities, ProviderKind,
     ProviderStatus, StreamResolver, StreamSource, SubsonicConfigInput,
 };
+pub use smart_playlist::{SmartPlaylist, SmartPlaylistRule, SmartPlaylistSort, SmartPlaylistSpec};
+pub use stats::{AlbumPlayStat, ArtistPlayStat, ListeningStats, TrackPlayStat};
 
 #[cfg(test)]
 mod tests {
@@ -50,6 +61,7 @@ mod tests {
             is_liked: false,
             added_at_unix: 1_700_000_000,
             updated_at_unix: 1_700_000_000,
+            replay_gain: None,
         }
     }
 
