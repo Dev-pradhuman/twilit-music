@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.devpradhuman.twilitmusic</id>
+  <name>Twilit Music</name>
+  <summary>Local-first, offline-first music player</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <description>
+    <p>
+      Twilit Music is a free, ad-free, offline-first, privacy-respecting local desktop music player
+      pairing a pure-Rust audio and library engine with a thin Tauri v2 desktop interface.
+    </p>
+    <ul>
+      <li>Gapless playback with pure-Rust decoding, cubic resampling, 10-band biquad EQ, ReplayGain, and crossfade</li>
+      <li>Instant SQLite FTS5 full-text search, smart playlists, local-only listening insights, and synced .lrc lyrics</li>
+      <li>Zero mandatory telemetry and zero outbound network requests unless you explicitly enable Audius, OpenSubsonic, or LRCLIB</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.devpradhuman.twilitmusic.desktop</launchable>
+  <url type="homepage">https://github.com/Dev-pradhuman/twilit-music</url>
+  <url type="vcs-browser">https://github.com/Dev-pradhuman/twilit-music</url>
+  <developer id="io.github.devpradhuman">
+    <name>Pradhuman</name>
+  </developer>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+
+  <provides>
+    <mediatype>audio/mpeg</mediatype>
+    <mediatype>audio/flac</mediatype>
+    <mediatype>audio/ogg</mediatype>
+    <mediatype>audio/mp4</mediatype>
+    <mediatype>audio/wav</mediatype>
+  </provides>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-04">
+      <description>
+        <p>Initial v0.1.0 release with local gapless playback, SQLite FTS5 search, 10-band EQ, ReplayGain, crossfade, synced lyrics, local stats, smart playlists, and optional Audius/OpenSubsonic support.</p>
+      </description>
+    </release>
+  </releases>
+
+  <content_rating type="oars-1.1" />
+</component>

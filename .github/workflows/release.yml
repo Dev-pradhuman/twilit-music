@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-release:
+    name: Build Linux Release Bundles
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Tauri v2 Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev \
+            rpm
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install and build frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run typecheck
+          npm run lint -- --max-warnings 0
+          npm test
+          npm run build
+
+      - name: Build Tauri Linux bundles (.deb, .rpm)
+        working-directory: apps/desktop
+        run: npx tauri build --bundles deb,rpm
+
+      - name: Build CLI and stage Linux release artifacts
+        run: |
+          cargo build --release --locked -p twilit-cli
+          mkdir -p dist-linux tarball-stage
+          cp target/release/bundle/deb/*.deb dist-linux/
+          cp target/release/bundle/rpm/*.rpm dist-linux/
+          install -Dm755 target/release/twilit-desktop tarball-stage/twilit-music
+          install -Dm755 target/release/twilit-cli tarball-stage/twilit-cli
+          install -Dm644 packaging/linux/twilit-music.desktop tarball-stage/twilit-music.desktop
+          install -Dm644 LICENSE tarball-stage/LICENSE
+          strip tarball-stage/twilit-music tarball-stage/twilit-cli
+          tar -czf dist-linux/twilit-music-linux-x86_64.tar.gz -C tarball-stage .
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-linux/*
+
+  windows-release:
+    name: Build Windows Release Installers
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install and build frontend
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tauri Windows installers (NSIS, MSI)
+        working-directory: apps/desktop
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Build CLI and stage Windows release artifacts
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p twilit-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Copy-Item target/release/bundle/nsis/*.exe dist-windows/
+          Copy-Item target/release/bundle/msi/*.msi dist-windows/
+          Copy-Item target/release/twilit-cli.exe dist-windows/twilit-cli-windows-x86_64.exe
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-windows/*
+
+  publish:
+    name: Checksums & GitHub Release
+    needs: [linux-release, windows-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release checksums artifact (workflow_dispatch preview)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-all
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

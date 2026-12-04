@@ -1,0 +1,23 @@
+pkgbase = twilit-music
+	pkgdesc = Free, ad-free, offline-first local desktop music player built in Rust and Tauri
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Dev-pradhuman/twilit-music
+	arch = x86_64
+	arch = aarch64
+	license = Apache-2.0
+	makedepends = rust
+	makedepends = cargo
+	makedepends = nodejs
+	makedepends = npm
+	makedepends = pkgconf
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = alsa-lib
+	depends = openssl
+	depends = dbus
+	source = twilit-music-0.1.0.tar.gz::https://github.com/Dev-pradhuman/twilit-music/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = twilit-music

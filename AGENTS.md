@@ -2,7 +2,7 @@
 
 `twilit-music` is a free, ad-free, offline-first, privacy-respecting local desktop music player licensed under Apache-2.0.
 It pairs a headless 5-crate Rust core (`symphonia` -> `rubato` -> `rtrb` -> `cpal`, SQLite WAL + FTS5) with a thin Tauri v2 + React/TypeScript UI.
-**Current Status:** `M8 Complete -> Ready for M9: Packaging & Rollout`.
+**Current Status:** `M9 Complete (v0.1.0 Release Ready) -> Maintenance & Post-v1.0 Android Rollout`.
 
 ## Target Repository Layout
 

@@ -1,0 +1,50 @@
+# Maintainer: Pradhuman <https://github.com/Dev-pradhuman>
+pkgname=twilit-music
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Free, ad-free, offline-first local desktop music player built in Rust and Tauri"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Dev-pradhuman/twilit-music"
+license=('Apache-2.0')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'libayatana-appindicator'
+  'alsa-lib'
+  'openssl'
+  'dbus'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'nodejs'
+  'npm'
+  'pkgconf'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  npm --prefix apps/desktop ci --cache "$srcdir/npm-cache"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/$pkgname-$pkgver/target"
+  npm --prefix apps/desktop run build
+  cargo build --release --locked -p twilit-desktop
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/twilit-desktop" "$pkgdir/usr/bin/twilit-music"
+  install -Dm644 "packaging/linux/twilit-music.desktop" "$pkgdir/usr/share/applications/twilit-music.desktop"
+  install -Dm644 "apps/desktop/src-tauri/icons/32x32.png" "$pkgdir/usr/share/icons/hicolor/32x32/apps/twilit-music.png"
+  install -Dm644 "apps/desktop/src-tauri/icons/128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/twilit-music.png"
+  install -Dm644 "apps/desktop/src-tauri/icons/icon.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/twilit-music.png"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/twilit-music/LICENSE"
+}
