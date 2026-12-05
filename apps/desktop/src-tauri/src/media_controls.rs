@@ -55,24 +55,32 @@ impl OsMediaControls {
     pub fn apply_event(&mut self, event: &DomainEvent) {
         match event {
             DomainEvent::TrackChanged { track } => {
+                let same_track = self
+                    .current_track
+                    .as_ref()
+                    .zip(track.as_deref())
+                    .is_some_and(|(prev, next)| prev.id == next.id);
                 self.current_track = track.as_deref().cloned();
-                self.last_position_ms = 0;
-                self.push_metadata();
-                self.push_playback();
+                if !same_track {
+                    self.last_position_ms = 0;
+                    self.push_metadata();
+                    self.push_playback();
+                }
             }
             DomainEvent::PlaybackStateChanged { state } => {
                 self.last_state = *state;
                 self.push_playback();
             }
             DomainEvent::PlaybackPosition { position_ms, .. } => {
-                let jumped =
-                    position_ms.abs_diff(self.last_position_ms) >= POSITION_SYNC_THRESHOLD_MS;
+                let sync_needed =
+                    should_sync_position(self.last_position_ms, *position_ms, self.last_state);
                 self.last_position_ms = *position_ms;
-                if jumped {
+                if sync_needed {
                     self.push_playback();
                 }
             }
-            DomainEvent::QueueUpdated { .. }
+            DomainEvent::PlaybackControlsChanged { .. }
+            | DomainEvent::QueueUpdated { .. }
             | DomainEvent::LibraryScanProgress { .. }
             | DomainEvent::LibraryUpdated { .. }
             | DomainEvent::DspSettingsUpdated { .. }
@@ -219,12 +227,20 @@ fn handle_media_event(event: MediaControlEvent, audio_weak: Option<&Weak<AudioEn
                 let _ = engine.set_volume(clamped as f32);
             }
         }
-        MediaControlEvent::SetShuffle(_)
-        | MediaControlEvent::OpenUri(_)
-        | MediaControlEvent::Raise
-        | MediaControlEvent::Quit
-        | _ => {}
+        MediaControlEvent::SetShuffle(enabled) => {
+            let _ = engine.set_shuffle(enabled);
+        }
+        MediaControlEvent::OpenUri(_) | MediaControlEvent::Raise | MediaControlEvent::Quit | _ => {}
     }
+}
+
+/// Returns `true` when MPRIS/SMTC position should push immediately (jump >=2s, seek backward, or paused seek).
+#[must_use]
+pub fn should_sync_position(prev_ms: u64, next_ms: u64, state: PlaybackState) -> bool {
+    let jumped = next_ms.abs_diff(prev_ms) >= POSITION_SYNC_THRESHOLD_MS;
+    let backward = next_ms < prev_ms;
+    let paused_seek = state != PlaybackState::Playing && next_ms != prev_ms;
+    jumped || backward || paused_seek
 }
 
 /// Computes bounded seek target in milliseconds for relative OS media seek events.
@@ -273,10 +289,39 @@ pub fn file_path_to_uri(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{OsMediaControls, compute_seek_target, file_path_to_uri};
+    use super::{OsMediaControls, compute_seek_target, file_path_to_uri, should_sync_position};
     use souvlaki::SeekDirection;
     use std::path::Path;
-    use twilit_core::{DomainEvent, PlaybackState};
+    use twilit_core::{
+        AudioFormat, CanonicalTrack, DomainEvent, PlaybackState, ProviderId, TrackId,
+    };
+
+    fn sample_track(id: &str, liked: bool) -> CanonicalTrack {
+        CanonicalTrack {
+            id: TrackId(id.to_owned()),
+            provider_id: ProviderId::local(),
+            external_id: format!("/music/{id}.flac"),
+            title: "Signal".to_owned(),
+            artist: "Synth".to_owned(),
+            album: "Midnight".to_owned(),
+            album_artist: None,
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: 120_000,
+            genre: None,
+            year: Some(2026),
+            file_path: format!("/music/{id}.flac"),
+            file_size: 1024,
+            bitrate_kbps: None,
+            sample_rate_hz: Some(48_000),
+            format: AudioFormat::Flac,
+            artwork_hash: None,
+            is_liked: liked,
+            added_at_unix: 100,
+            updated_at_unix: 100,
+            replay_gain: None,
+        }
+    }
 
     #[test]
     fn compute_seek_target_clamps_bounds() {
@@ -308,5 +353,40 @@ mod tests {
             state: PlaybackState::Paused,
         });
         mc.apply_event(&DomainEvent::TrackChanged { track: None });
+    }
+
+    #[test]
+    fn os_media_controls_preserves_position_on_same_track_like_update_and_syncs_paused_seeks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut mc = OsMediaControls::new(temp.path().to_path_buf(), None, None);
+
+        mc.apply_event(&DomainEvent::TrackChanged {
+            track: Some(Box::new(sample_track("trk-1", false))),
+        });
+        mc.apply_event(&DomainEvent::PlaybackStateChanged {
+            state: PlaybackState::Paused,
+        });
+        mc.apply_event(&DomainEvent::PlaybackPosition {
+            position_ms: 45_000,
+            duration_ms: 120_000,
+        });
+        assert_eq!(mc.last_position_ms, 45_000);
+
+        // Toggling like emits TrackChanged for the same track ID and must NOT reset progress to 0.
+        mc.apply_event(&DomainEvent::TrackChanged {
+            track: Some(Box::new(sample_track("trk-1", true))),
+        });
+        assert_eq!(mc.last_position_ms, 45_000);
+        assert_eq!(mc.current_track.as_ref().map(|t| t.is_liked), Some(true));
+
+        // Normal forward playback tick stays throttled below threshold, while paused or backward seeks sync immediately.
+        assert!(!should_sync_position(
+            10_000,
+            10_150,
+            PlaybackState::Playing
+        ));
+        assert!(should_sync_position(10_000, 10_250, PlaybackState::Paused));
+        assert!(should_sync_position(10_000, 9_500, PlaybackState::Playing));
+        assert!(should_sync_position(10_000, 12_500, PlaybackState::Playing));
     }
 }

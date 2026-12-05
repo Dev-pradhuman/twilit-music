@@ -18,14 +18,24 @@ import { TrackTable } from "./TrackTable";
 export function AlbumDetailView({ album }: { album: AlbumSummary }) {
   const { state, actions } = useTwilitStore();
   const trackIds = state.albumTracks.map((t) => t.id);
+  const loadedDurationMs = state.albumTracks.reduce(
+    (sum, t) => sum + t.durationMs,
+    0,
+  );
+  const displayTrackCount = state.detailLoading
+    ? album.trackCount
+    : state.albumTracks.length;
+  const displayDurationMs = state.detailLoading
+    ? album.totalDurationMs
+    : loadedDurationMs;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-end gap-5 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-6 py-5">
+      <div className="flex shrink-0 flex-wrap items-end gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:gap-5 sm:px-6 sm:py-5">
         <ArtworkCover
           artworkHash={album.artworkHash}
           alt={album.title}
-          sizeClass="h-28 w-28"
+          sizeClass="h-24 w-24 sm:h-28 sm:w-28"
           roundedClass="rounded-xl"
           variant="album"
           iconClassName="h-10 w-10"
@@ -41,16 +51,19 @@ export function AlbumDetailView({ album }: { album: AlbumSummary }) {
             <ArrowLeft className="h-3.5 w-3.5" />
             All Albums
           </button>
-          <h1 className="truncate text-2xl font-bold tracking-tight text-white">
+          <h1
+            title={album.title}
+            className="truncate text-xl font-bold tracking-tight text-white sm:text-2xl"
+          >
             {album.title}
           </h1>
-          <p className="mt-1 text-xs text-zinc-400">
+          <p className="mt-1 text-xs tabular-nums text-zinc-400">
             <span className="font-medium text-zinc-200">{album.artist}</span>
             {album.year !== null ? ` · ${String(album.year)}` : ""}
-            {` · ${String(album.trackCount)} tracks · ${formatTotalDuration(album.totalDurationMs)}`}
+            {` · ${String(displayTrackCount)} ${displayTrackCount === 1 ? "track" : "tracks"} · ${formatTotalDuration(displayDurationMs)}`}
           </p>
 
-          <div className="mt-4 flex items-center gap-2.5">
+          <div className="mt-4 flex flex-wrap items-center gap-2.5">
             <button
               type="button"
               disabled={trackIds.length === 0}
@@ -79,6 +92,7 @@ export function AlbumDetailView({ album }: { album: AlbumSummary }) {
 
       <TrackTable
         tracks={state.albumTracks}
+        loading={state.detailLoading}
         showAlbumColumn={false}
         showTrackNumbers
         emptyState={
@@ -92,15 +106,18 @@ export function AlbumDetailView({ album }: { album: AlbumSummary }) {
 export function ArtistDetailView({ artist }: { artist: ArtistSummary }) {
   const { state, actions } = useTwilitStore();
   const trackIds = state.artistTracks.map((t) => t.id);
+  const displayTrackCount = state.detailLoading
+    ? artist.trackCount
+    : state.artistTracks.length;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-6 py-5">
-        <div className="flex items-center gap-4">
-          <div className="flex h-16 w-16 items-center justify-center rounded-full border border-white/[0.1] bg-[#18181d] text-violet-300">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:px-6 sm:py-5">
+        <div className="flex min-w-0 items-center gap-4">
+          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-[#18181d] text-violet-300 sm:h-16 sm:w-16">
             <Mic2 className="h-7 w-7" />
           </div>
-          <div>
+          <div className="min-w-0">
             <button
               type="button"
               onClick={() => {
@@ -111,13 +128,16 @@ export function ArtistDetailView({ artist }: { artist: ArtistSummary }) {
               <ArrowLeft className="h-3.5 w-3.5" />
               All Artists
             </button>
-            <h1 className="text-2xl font-bold tracking-tight text-white">
+            <h1
+              title={artist.name}
+              className="truncate text-xl font-bold tracking-tight text-white sm:text-2xl"
+            >
               {artist.name}
             </h1>
-            <p className="mt-0.5 text-xs text-zinc-400">
+            <p className="mt-0.5 text-xs tabular-nums text-zinc-400">
               {artist.albumCount} {artist.albumCount === 1 ? "album" : "albums"}{" "}
-              · {artist.trackCount}{" "}
-              {artist.trackCount === 1 ? "track" : "tracks"}
+              · {displayTrackCount}{" "}
+              {displayTrackCount === 1 ? "track" : "tracks"}
             </p>
           </div>
         </div>
@@ -150,6 +170,7 @@ export function ArtistDetailView({ artist }: { artist: ArtistSummary }) {
 
       <TrackTable
         tracks={state.artistTracks}
+        loading={state.detailLoading}
         emptyState={
           <p className="text-sm text-zinc-500">
             No tracks found for this artist.
@@ -195,12 +216,12 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-6 py-5">
-        <div className="flex items-center gap-4">
-          <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-white/[0.1] bg-[#18181d] text-violet-300">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:px-6 sm:py-5">
+        <div className="flex min-w-0 items-center gap-4">
+          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-white/[0.1] bg-[#18181d] text-violet-300 sm:h-16 sm:w-16">
             <ListMusic className="h-7 w-7" />
           </div>
-          <div>
+          <div className="min-w-0">
             {renaming ? (
               <form
                 onSubmit={(e) => {
@@ -217,6 +238,7 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
                   }}
                   onKeyDown={(e) => {
                     if (e.key === "Escape") {
+                      e.stopPropagation();
                       setRenaming(false);
                     }
                   }}
@@ -231,7 +253,10 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
               </form>
             ) : (
               <div className="flex items-center gap-2">
-                <h1 className="text-2xl font-bold tracking-tight text-white">
+                <h1
+                  title={playlist.name}
+                  className="truncate text-xl font-bold tracking-tight text-white sm:text-2xl"
+                >
                   {playlist.name}
                 </h1>
                 <button
@@ -241,13 +266,13 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
                     setRenameDraft(playlist.name);
                     setRenaming(true);
                   }}
-                  className="rounded-md p-1 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
+                  className="shrink-0 rounded-md p-1 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
                 >
                   <Edit3 className="h-3.5 w-3.5" />
                 </button>
               </div>
             )}
-            <p className="mt-1 text-xs text-zinc-400">
+            <p className="mt-1 text-xs tabular-nums text-zinc-400">
               {state.playlistTracks.length}{" "}
               {state.playlistTracks.length === 1 ? "track" : "tracks"} ·{" "}
               {formatTotalDuration(totalMs)}
@@ -255,7 +280,7 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={trackIds.length === 0}
@@ -317,6 +342,7 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
 
       <TrackTable
         tracks={state.playlistTracks}
+        loading={state.detailLoading}
         playlistContext={{ playlistId: playlist.id }}
         emptyState={
           <div className="max-w-sm text-center">

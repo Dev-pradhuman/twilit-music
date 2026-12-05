@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ListMusic, Trash2, Volume2, X } from "lucide-react";
+import { ListMusic, Trash2, X } from "lucide-react";
 import { formatDurationMs } from "../lib/format";
 import { useTwilitStore } from "../state/context";
 import { ArtworkCover } from "./ArtworkCover";
@@ -22,8 +22,11 @@ export function QueueDrawer() {
     return null;
   }
 
+  const isPlaying =
+    state.snapshot.state === "playing" || state.snapshot.state === "buffering";
+
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col border-l border-white/[0.08] bg-[#111115]">
+    <aside className="flex h-full w-72 shrink-0 flex-col border-l border-white/[0.08] bg-[#111115] max-md:fixed max-md:top-14 max-md:right-0 max-md:bottom-22 max-md:z-40 max-md:shadow-2xl lg:w-88">
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.06] px-4">
         <div className="flex items-center gap-2">
           <ListMusic className="h-4 w-4 text-violet-400" />
@@ -49,6 +52,7 @@ export function QueueDrawer() {
           <button
             type="button"
             aria-label="Close queue drawer"
+            title="Close Queue (Escape)"
             onClick={() => {
               actions.toggleQueue(false);
             }}
@@ -107,13 +111,17 @@ export function QueueDrawer() {
                     />
                     <div className="min-w-0 flex-1">
                       <p
+                        title={item.track.title}
                         className={`truncate text-sm font-medium ${
                           isActive ? "text-violet-300" : "text-zinc-100"
                         }`}
                       >
                         {item.track.title}
                       </p>
-                      <p className="truncate text-xs text-zinc-400">
+                      <p
+                        title={item.track.artist}
+                        className="truncate text-xs text-zinc-400"
+                      >
                         {item.track.artist}
                       </p>
                     </div>
@@ -121,7 +129,23 @@ export function QueueDrawer() {
 
                   <div className="flex shrink-0 items-center gap-1.5">
                     {isActive && (
-                      <Volume2 className="h-3.5 w-3.5 text-violet-400" />
+                      <span className="inline-flex h-3.5 items-end gap-[2px]">
+                        <span
+                          className={`w-[2px] rounded-full bg-violet-400 ${
+                            isPlaying ? "twilit-eq-bar-1 h-3" : "h-1.5 opacity-80"
+                          }`}
+                        />
+                        <span
+                          className={`w-[2px] rounded-full bg-violet-400 ${
+                            isPlaying ? "twilit-eq-bar-2 h-3.5" : "h-2.5 opacity-80"
+                          }`}
+                        />
+                        <span
+                          className={`w-[2px] rounded-full bg-violet-400 ${
+                            isPlaying ? "twilit-eq-bar-3 h-2" : "h-1.5 opacity-80"
+                          }`}
+                        />
+                      </span>
                     )}
                     <span className="text-[11px] tabular-nums text-zinc-500">
                       {formatDurationMs(item.track.durationMs)}
@@ -132,7 +156,7 @@ export function QueueDrawer() {
                       onClick={() => {
                         void actions.removeQueueItem(vRow.index);
                       }}
-                      className="rounded p-1 text-zinc-500 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/[0.08] hover:text-zinc-200"
+                      className="rounded p-1 text-zinc-500 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-white/[0.08] hover:text-zinc-200"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>

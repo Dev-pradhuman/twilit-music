@@ -13,20 +13,24 @@ const SORT_OPTIONS: Array<{ value: TrackSort; label: string }> = [
 export function SongsView() {
   const { state, actions } = useTwilitStore();
   const trackIds = state.tracks.map((t) => t.id);
+  const totalIndexed = state.dbHealth?.trackCount ?? state.tracks.length;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] px-6 py-5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] px-4 py-4 sm:px-6 sm:py-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-white">
             All Songs
           </h1>
           <p className="mt-0.5 text-xs tabular-nums text-zinc-400">
-            {state.tracks.length.toLocaleString()} local tracks
+            {state.tracks.length.toLocaleString()}
+            {state.libraryLoadingMore && totalIndexed > state.tracks.length
+              ? ` of ${totalIndexed.toLocaleString()} loading...`
+              : " local tracks"}
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Sort tracks"
             value={state.sort}
@@ -70,6 +74,7 @@ export function SongsView() {
 
       <TrackTable
         tracks={state.tracks}
+        loading={!state.initialized}
         emptyState={
           <div className="max-w-sm text-center">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-white/[0.08] bg-[#18181d] text-violet-400">
@@ -105,7 +110,7 @@ export function LikedView() {
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] px-6 py-5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] px-4 py-4 sm:px-6 sm:py-5">
         <div className="flex items-center gap-3.5">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-violet-500/30 to-indigo-500/20 text-violet-300 ring-1 ring-violet-400/30">
             <Heart className="h-5 w-5 fill-current" />
@@ -148,6 +153,7 @@ export function LikedView() {
 
       <TrackTable
         tracks={state.likedTracks}
+        loading={!state.initialized}
         emptyState={
           <div className="max-w-sm text-center">
             <Heart className="mx-auto mb-2.5 h-8 w-8 text-zinc-600" />

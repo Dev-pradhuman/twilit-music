@@ -89,10 +89,11 @@ struct ActiveSpan {
 pub struct AudioEngine {
     cmd_tx: Sender<EngineCommand>,
     event_rx: Receiver<DomainEvent>,
+    dsp: Arc<DspControl>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
     queue_items: Arc<Mutex<Vec<QueueItem>>>,
     dsp_settings: Arc<Mutex<AudioDspSettings>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AudioEngine {
@@ -175,6 +176,7 @@ impl AudioEngine {
         let dsp_settings = Arc::new(Mutex::new(AudioDspSettings::default()));
         let dsp_settings_worker = Arc::clone(&dsp_settings);
 
+        let dsp_shared = Arc::clone(&dsp);
         let worker = thread::Builder::new()
             .name("twilit-audio-worker".to_owned())
             .spawn(move || {
@@ -196,10 +198,11 @@ impl AudioEngine {
         Ok(Self {
             cmd_tx,
             event_rx,
+            dsp: dsp_shared,
             snapshot,
             queue_items,
             dsp_settings,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
         })
     }
 
@@ -303,11 +306,19 @@ impl AudioEngine {
 
     /// Sets playback volume (`0.0..=1.5`).
     pub fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
+        self.dsp.set_volume(volume);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.volume = self.dsp.volume();
+        }
         self.send_cmd(EngineCommand::SetVolume(volume))
     }
 
     /// Enables or disables mute.
     pub fn set_mute(&self, muted: bool) -> Result<(), AudioError> {
+        self.dsp.set_muted(muted);
+        if let Ok(mut guard) = self.snapshot.lock() {
+            guard.muted = self.dsp.is_muted();
+        }
         self.send_cmd(EngineCommand::SetMute(muted))
     }
 
@@ -336,9 +347,11 @@ impl AudioEngine {
     }
 
     /// Requests orderly shutdown and joins the audio worker thread.
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
-        if let Some(handle) = self.worker.take() {
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
             let _ = handle.join();
         }
     }
@@ -706,16 +719,19 @@ impl AudioWorker {
             EngineCommand::SetVolume(vol) => {
                 self.dsp.set_volume(vol);
                 self.refresh_snapshot();
+                self.emit_controls_changed();
             }
             EngineCommand::SetMute(muted) => {
                 self.dsp.set_muted(muted);
                 self.refresh_snapshot();
+                self.emit_controls_changed();
             }
             EngineCommand::SetRepeat(mode) => {
                 self.queue.set_repeat_mode(mode);
                 self.prefetched_next = None;
                 self.ensure_prefetched_next();
                 self.refresh_snapshot();
+                self.emit_controls_changed();
             }
             EngineCommand::SetShuffle(enabled) => {
                 self.queue.set_shuffle(enabled);
@@ -723,6 +739,7 @@ impl AudioWorker {
                 self.ensure_prefetched_next();
                 self.emit_queue_updated();
                 self.refresh_snapshot();
+                self.emit_controls_changed();
             }
             EngineCommand::SetDspSettings(settings) => {
                 let clean = settings.sanitized();
@@ -1497,6 +1514,15 @@ impl AudioWorker {
                 });
             }
         }
+    }
+
+    fn emit_controls_changed(&self) {
+        self.emit(DomainEvent::PlaybackControlsChanged {
+            volume: self.dsp.volume(),
+            muted: self.dsp.is_muted(),
+            shuffle: self.queue.is_shuffle(),
+            repeat_mode: self.queue.repeat_mode(),
+        });
     }
 
     fn emit_queue_updated(&self) {

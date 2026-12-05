@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Disc3, Music2 } from "lucide-react";
-import { getCachedArtworkUrl, resolveArtworkUrl } from "../lib/artwork";
+import {
+  getCachedArtworkUrl,
+  invalidateArtworkUrl,
+  resolveArtworkUrl,
+} from "../lib/artwork";
 
 interface ArtworkCoverProps {
   artworkHash: string | null | undefined;
@@ -11,7 +15,7 @@ interface ArtworkCoverProps {
   iconClassName?: string;
 }
 
-export function ArtworkCover({
+export const ArtworkCover = memo(function ArtworkCover({
   artworkHash,
   alt,
   sizeClass = "h-10 w-10",
@@ -59,10 +63,12 @@ export function ArtworkCover({
           src={activeUrl}
           alt={alt}
           loading="lazy"
+          decoding="async"
           draggable={false}
           className="h-full w-full object-cover"
           onError={() => {
             if (artworkHash) {
+              invalidateArtworkUrl(artworkHash);
               setFailedHash(artworkHash);
             }
           }}
@@ -78,4 +84,4 @@ export function ArtworkCover({
       )}
     </div>
   );
-}
+});

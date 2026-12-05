@@ -14,7 +14,7 @@ export function StatsView() {
   const { stats, statsWindowDays, statsLoading } = state;
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6">
+    <section className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] pb-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-white">
@@ -94,7 +94,24 @@ export function StatsView() {
         </div>
       </div>
 
-      {(stats?.totalPlays ?? 0) === 0 ? (
+      {statsLoading && stats === null ? (
+        <div className="mt-6 grid gap-5 lg:grid-cols-3">
+          {[0, 1, 2].map((col) => (
+            <div
+              key={col}
+              className="space-y-3 rounded-xl border border-white/[0.07] bg-[#111115] p-4"
+            >
+              <div className="h-3 w-24 animate-pulse rounded bg-white/[0.08]" />
+              {[0, 1, 2, 3].map((row) => (
+                <div
+                  key={row}
+                  className="h-10 animate-pulse rounded-lg bg-white/[0.04]"
+                />
+              ))}
+            </div>
+          ))}
+        </div>
+      ) : (stats?.totalPlays ?? 0) === 0 ? (
         <div className="mt-8 flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.08] p-10 text-center">
           <BarChart3 className="mb-2 h-8 w-8 text-zinc-600" />
           <p className="text-sm font-medium text-zinc-300">
@@ -134,10 +151,16 @@ export function StatsView() {
                     sizeClass="h-9 w-9"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-medium text-zinc-100">
+                    <p
+                      title={entry.track.title}
+                      className="truncate text-xs font-medium text-zinc-100"
+                    >
                       {entry.track.title}
                     </p>
-                    <p className="truncate text-[11px] text-zinc-400">
+                    <p
+                      title={entry.track.artist}
+                      className="truncate text-[11px] text-zinc-400"
+                    >
                       {entry.track.artist} ·{" "}
                       {formatDurationMs(entry.track.durationMs)}
                     </p>
@@ -170,7 +193,10 @@ export function StatsView() {
                       {idx + 1}
                     </span>
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-medium text-zinc-100">
+                      <p
+                        title={entry.artist}
+                        className="truncate text-xs font-medium text-zinc-100"
+                      >
                         {entry.artist}
                       </p>
                       <p className="text-[11px] text-zinc-400">
@@ -208,10 +234,16 @@ export function StatsView() {
                     variant="album"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-medium text-zinc-100">
+                    <p
+                      title={entry.album}
+                      className="truncate text-xs font-medium text-zinc-100"
+                    >
                       {entry.album}
                     </p>
-                    <p className="truncate text-[11px] text-zinc-400">
+                    <p
+                      title={entry.artist}
+                      className="truncate text-[11px] text-zinc-400"
+                    >
                       {entry.artist}
                     </p>
                   </div>

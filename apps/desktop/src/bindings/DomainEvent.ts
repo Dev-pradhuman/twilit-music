@@ -4,8 +4,9 @@ import type { AudioDspSettings } from "./AudioDspSettings";
 import type { CanonicalTrack } from "./CanonicalTrack";
 import type { PlaybackState } from "./PlaybackState";
 import type { QueueItem } from "./QueueItem";
+import type { RepeatMode } from "./RepeatMode";
 
 /**
  * Authoritative domain event stream emitted by Rust state owners.
  */
-export type DomainEvent = { "type": "playbackStateChanged", "payload": { state: PlaybackState, } } | { "type": "playbackPosition", "payload": { positionMs: number, durationMs: number, } } | { "type": "trackChanged", "payload": { track: CanonicalTrack | null, } } | { "type": "queueUpdated", "payload": { items: Array<QueueItem>, currentIndex: number | null, } } | { "type": "libraryScanProgress", "payload": { scanned: number, total: number | null, currentPath: string | null, } } | { "type": "libraryUpdated", "payload": { added: number, updated: number, removed: number, } } | { "type": "dspSettingsUpdated", "payload": { settings: AudioDspSettings, } } | { "type": "errorOccurred", "payload": { error: AppError, } };
+export type DomainEvent = { "type": "playbackStateChanged", "payload": { state: PlaybackState, } } | { "type": "playbackPosition", "payload": { positionMs: number, durationMs: number, } } | { "type": "playbackControlsChanged", "payload": { volume: number, muted: boolean, shuffle: boolean, repeatMode: RepeatMode, } } | { "type": "trackChanged", "payload": { track: CanonicalTrack | null, } } | { "type": "queueUpdated", "payload": { items: Array<QueueItem>, currentIndex: number | null, } } | { "type": "libraryScanProgress", "payload": { scanned: number, total: number | null, currentPath: string | null, } } | { "type": "libraryUpdated", "payload": { added: number, updated: number, removed: number, } } | { "type": "dspSettingsUpdated", "payload": { settings: AudioDspSettings, } } | { "type": "errorOccurred", "payload": { error: AppError, } };

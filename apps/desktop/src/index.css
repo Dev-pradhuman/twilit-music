@@ -70,3 +70,29 @@ input[type="range"].twilit-range::-webkit-slider-thumb {
 input[type="range"].twilit-range:hover::-webkit-slider-thumb {
   transform: scale(1.15);
 }
+
+/* Subtle active-track equalizer bars */
+@keyframes twilit-eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.twilit-eq-bar-1 {
+  transform-origin: bottom;
+  animation: twilit-eq-bounce 0.8s ease-in-out infinite;
+}
+
+.twilit-eq-bar-2 {
+  transform-origin: bottom;
+  animation: twilit-eq-bounce 0.65s ease-in-out 0.2s infinite;
+}
+
+.twilit-eq-bar-3 {
+  transform-origin: bottom;
+  animation: twilit-eq-bounce 0.9s ease-in-out 0.35s infinite;
+}

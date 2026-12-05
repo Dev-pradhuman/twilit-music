@@ -7,6 +7,8 @@ import {
   type ReactNode,
 } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import type { PlaybackState, ScanSummary } from "../bindings";
+import { clearNegativeArtworkCache } from "../lib/artwork";
 import {
   formatIpcError,
   nextRepeatMode,
@@ -20,8 +22,23 @@ import {
 } from "./context";
 import { createInitialUiState, twilitUiReducer } from "./reducer";
 
-const LIBRARY_PAGE_LIMIT = 50_000;
-const SEARCH_LIMIT = 200;
+const LIBRARY_CHUNK_SIZE = 2_000;
+const INITIAL_SEARCH_LIMIT = 200;
+const VOLUME_THROTTLE_MS = 45;
+const TOAST_TTL_MS = 4_500;
+
+function formatScanSummaryToast(summary: ScanSummary): string {
+  const parts: string[] = [];
+  if (summary.added > 0) parts.push(`+${summary.added.toLocaleString()} added`);
+  if (summary.updated > 0)
+    parts.push(`${summary.updated.toLocaleString()} updated`);
+  if (summary.removed > 0)
+    parts.push(`${summary.removed.toLocaleString()} removed`);
+  if (parts.length === 0) {
+    return `Scan complete: ${summary.scannedFiles.toLocaleString()} files up to date`;
+  }
+  return `Scan complete (${String(summary.durationMs)} ms): ${parts.join(", ")}`;
+}
 
 export function TwilitProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(
@@ -34,8 +51,49 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchTimerRef = useRef<number | null>(null);
+  const primaryFetchEpochRef = useRef(0);
+  const sortFetchEpochRef = useRef(0);
+  const prevLibraryRevisionRef = useRef(0);
+  const prevSortRef = useRef(state.sort);
+
+  const posTrackerRef = useRef<{
+    posMs: number;
+    durMs: number;
+    playbackState: PlaybackState;
+    trackId: string | null;
+    updatedAtPerfMs: number;
+  }>({
+    posMs: 0,
+    durMs: 0,
+    playbackState: "stopped",
+    trackId: null,
+    updatedAtPerfMs: 0,
+  });
+
+  const pendingSeekRef = useRef<{
+    targetMs: number;
+    expiresAtMs: number;
+  } | null>(null);
+
+  const volumePendingRef = useRef<{
+    volume: number;
+    unmute: boolean;
+    timer: number | null;
+  }>({
+    volume: 1.0,
+    unmute: false,
+    timer: null,
+  });
+  const volumeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const dspPendingRef = useRef<{
+    settings: TwilitContextValue["state"]["dspSettings"] | null;
+    timer: number | null;
+  }>({ settings: null, timer: null });
+  const dspChainRef = useRef<Promise<void>>(Promise.resolve());
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
 
   const reportError = useCallback((err: unknown) => {
     const formatted = formatIpcError(err);
@@ -45,8 +103,40 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
     dispatch({ type: "pushToast", tone: "error", text: formatted });
   }, []);
 
+  const drainPaginated = useCallback(
+    async <T,>(
+      pageSize: number,
+      initialOffset: number,
+      fetchPage: (limit: number, offset: number) => Promise<T[]>,
+      onPage: (items: T[]) => void,
+      isStillCurrent: () => boolean,
+    ) => {
+      let offset = initialOffset;
+      while (isStillCurrent()) {
+        const chunk = await fetchPage(pageSize, offset);
+        if (!isStillCurrent() || chunk.length === 0) {
+          break;
+        }
+        onPage(chunk);
+        if (chunk.length < pageSize) {
+          break;
+        }
+        offset += chunk.length;
+      }
+    },
+    [],
+  );
+
   const refreshPrimaryLists = useCallback(async () => {
+    const myEpoch = ++primaryFetchEpochRef.current;
+    const sortEpoch = ++sortFetchEpochRef.current;
+    const isCurrent = () =>
+      primaryFetchEpochRef.current === myEpoch &&
+      sortFetchEpochRef.current === sortEpoch;
+    const isPrimaryCurrent = () => primaryFetchEpochRef.current === myEpoch;
     const current = stateRef.current;
+    const activeSort = current.sort;
+
     try {
       const [
         tracks,
@@ -60,11 +150,13 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         providers,
         dspSettings,
         lrclibEnabled,
+        snap,
+        queue,
       ] = await Promise.all([
-        twilitIpc.libraryListTracks(LIBRARY_PAGE_LIMIT, 0, current.sort),
-        twilitIpc.libraryListAlbums(LIBRARY_PAGE_LIMIT, 0),
-        twilitIpc.libraryListArtists(LIBRARY_PAGE_LIMIT, 0),
-        twilitIpc.libraryListLiked(LIBRARY_PAGE_LIMIT, 0),
+        twilitIpc.libraryListTracks(LIBRARY_CHUNK_SIZE, 0, activeSort),
+        twilitIpc.libraryListAlbums(LIBRARY_CHUNK_SIZE, 0),
+        twilitIpc.libraryListArtists(LIBRARY_CHUNK_SIZE, 0),
+        twilitIpc.libraryListLiked(LIBRARY_CHUNK_SIZE, 0),
         twilitIpc.playlistList(),
         twilitIpc.smartPlaylistList(),
         twilitIpc.libraryListRoots(),
@@ -72,7 +164,13 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         twilitIpc.providersList(),
         twilitIpc.audioGetDspSettings(),
         twilitIpc.lyricsGetLrclibEnabled(),
+        twilitIpc.audioSnapshot(),
+        twilitIpc.audioQueue(),
       ]);
+
+      if (!isPrimaryCurrent()) {
+        return;
+      }
 
       dispatch({ type: "setTracks", tracks });
       dispatch({ type: "setAlbums", albums });
@@ -84,29 +182,146 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       dispatch({ type: "setProviders", providers });
       dispatch({ type: "setDspSettings", settings: dspSettings });
       dispatch({ type: "setLrclibEnabled", enabled: lrclibEnabled });
-
-      const snap = await twilitIpc.audioSnapshot();
-      const queue = await twilitIpc.audioQueue();
       dispatch({ type: "bootstrap", snapshot: snap, queue, dbHealth });
 
-      if (current.nav.kind === "playlist") {
+      posTrackerRef.current = {
+        posMs: snap.positionMs,
+        durMs: snap.durationMs,
+        playbackState: snap.state,
+        trackId: snap.currentTrack?.id ?? null,
+        updatedAtPerfMs: performance.now(),
+      };
+
+      const needsTailTracks = tracks.length === LIBRARY_CHUNK_SIZE;
+      const needsTailAlbums = albums.length === LIBRARY_CHUNK_SIZE;
+      const needsTailArtists = artists.length === LIBRARY_CHUNK_SIZE;
+      const needsTailLiked = liked.length === LIBRARY_CHUNK_SIZE;
+
+      if (
+        needsTailTracks ||
+        needsTailAlbums ||
+        needsTailArtists ||
+        needsTailLiked
+      ) {
+        dispatch({ type: "setLibraryLoadingMore", loading: true });
+        await Promise.all([
+          needsTailTracks
+            ? drainPaginated(
+                LIBRARY_CHUNK_SIZE,
+                tracks.length,
+                (lim, off) => twilitIpc.libraryListTracks(lim, off, activeSort),
+                (page) => {
+                  dispatch({ type: "appendTracks", tracks: page });
+                },
+                isCurrent,
+              )
+            : Promise.resolve(),
+          needsTailAlbums
+            ? drainPaginated(
+                LIBRARY_CHUNK_SIZE,
+                albums.length,
+                (lim, off) => twilitIpc.libraryListAlbums(lim, off),
+                (page) => {
+                  dispatch({ type: "appendAlbums", albums: page });
+                },
+                isPrimaryCurrent,
+              )
+            : Promise.resolve(),
+          needsTailArtists
+            ? drainPaginated(
+                LIBRARY_CHUNK_SIZE,
+                artists.length,
+                (lim, off) => twilitIpc.libraryListArtists(lim, off),
+                (page) => {
+                  dispatch({ type: "appendArtists", artists: page });
+                },
+                isPrimaryCurrent,
+              )
+            : Promise.resolve(),
+          needsTailLiked
+            ? drainPaginated(
+                LIBRARY_CHUNK_SIZE,
+                liked.length,
+                (lim, off) => twilitIpc.libraryListLiked(lim, off),
+                (page) => {
+                  dispatch({ type: "appendLikedTracks", tracks: page });
+                },
+                isPrimaryCurrent,
+              )
+            : Promise.resolve(),
+        ]);
+        if (isPrimaryCurrent()) {
+          dispatch({ type: "setLibraryLoadingMore", loading: false });
+        }
+      }
+    } catch (err: unknown) {
+      dispatch({ type: "setLibraryLoadingMore", loading: false });
+      reportError(err);
+    }
+  }, [drainPaginated, reportError]);
+
+  const refreshSortedTracks = useCallback(
+    async (sort: TwilitUiStateSort) => {
+      const sortEpoch = ++sortFetchEpochRef.current;
+      const isStillCurrent = () => sortFetchEpochRef.current === sortEpoch;
+
+      try {
+        const firstPage = await twilitIpc.libraryListTracks(
+          LIBRARY_CHUNK_SIZE,
+          0,
+          sort,
+        );
+        if (!isStillCurrent()) {
+          return;
+        }
+        dispatch({ type: "setTracks", tracks: firstPage });
+        if (firstPage.length === LIBRARY_CHUNK_SIZE) {
+          dispatch({ type: "setLibraryLoadingMore", loading: true });
+          await drainPaginated(
+            LIBRARY_CHUNK_SIZE,
+            firstPage.length,
+            (lim, off) => twilitIpc.libraryListTracks(lim, off, sort),
+            (page) => {
+              dispatch({ type: "appendTracks", tracks: page });
+            },
+            isStillCurrent,
+          );
+          if (isStillCurrent()) {
+            dispatch({ type: "setLibraryLoadingMore", loading: false });
+          }
+        }
+      } catch (err: unknown) {
+        dispatch({ type: "setLibraryLoadingMore", loading: false });
+        reportError(err);
+      }
+    },
+    [drainPaginated, reportError],
+  );
+
+  const refreshPlaylistsOnly = useCallback(async () => {
+    try {
+      const playlists = await twilitIpc.playlistList();
+      dispatch({ type: "setPlaylists", playlists });
+      const currentNav = stateRef.current.nav;
+      if (currentNav.kind === "playlist") {
         const pTracks = await twilitIpc.playlistGetTracks(
-          current.nav.playlistId,
+          currentNav.playlistId,
         );
         dispatch({ type: "setPlaylistTracks", tracks: pTracks });
-      } else if (current.nav.kind === "albumDetail") {
-        const aTracks = await twilitIpc.libraryGetAlbumTracks(
-          current.nav.album.id,
-        );
-        dispatch({ type: "setAlbumTracks", tracks: aTracks });
-      } else if (current.nav.kind === "artistDetail") {
-        const arTracks = await twilitIpc.libraryGetArtistTracks(
-          current.nav.artist.id,
-        );
-        dispatch({ type: "setArtistTracks", tracks: arTracks });
-      } else if (current.nav.kind === "smartPlaylist") {
+      }
+    } catch (err: unknown) {
+      reportError(err);
+    }
+  }, [reportError]);
+
+  const refreshSmartPlaylistsOnly = useCallback(async () => {
+    try {
+      const smartPlaylists = await twilitIpc.smartPlaylistList();
+      dispatch({ type: "setSmartPlaylists", playlists: smartPlaylists });
+      const currentNav = stateRef.current.nav;
+      if (currentNav.kind === "smartPlaylist") {
         const spTracks = await twilitIpc.smartPlaylistGetTracks(
-          current.nav.smartPlaylistId,
+          currentNav.smartPlaylistId,
         );
         dispatch({ type: "setSmartPlaylistTracks", tracks: spTracks });
       }
@@ -118,13 +333,57 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | null = null;
+    const toastTimers = toastTimersRef.current;
+    const volumePending = volumePendingRef.current;
+    const dspPending = dspPendingRef.current;
 
     async function init() {
       try {
         unlisten = await twilitIpc.subscribeDomainEvents((ev) => {
-          if (active) {
-            dispatch({ type: "domainEvent", event: ev });
+          if (!active) {
+            return;
           }
+          if (ev.type === "libraryUpdated") {
+            clearNegativeArtworkCache();
+          } else if (ev.type === "playbackPosition") {
+            const pending = pendingSeekRef.current;
+            if (pending !== null && Date.now() < pending.expiresAtMs) {
+              if (Math.abs(ev.payload.positionMs - pending.targetMs) <= 1_500) {
+                pendingSeekRef.current = null;
+              } else {
+                return;
+              }
+            } else {
+              pendingSeekRef.current = null;
+            }
+            posTrackerRef.current = {
+              ...posTrackerRef.current,
+              posMs: ev.payload.positionMs,
+              durMs: ev.payload.durationMs,
+              updatedAtPerfMs: performance.now(),
+            };
+          } else if (ev.type === "playbackStateChanged") {
+            posTrackerRef.current = {
+              ...posTrackerRef.current,
+              playbackState: ev.payload.state,
+              updatedAtPerfMs: performance.now(),
+            };
+          } else if (ev.type === "trackChanged") {
+            const nextId = ev.payload.track?.id ?? null;
+            const sameTrack =
+              nextId !== null && nextId === posTrackerRef.current.trackId;
+            if (!sameTrack) {
+              pendingSeekRef.current = null;
+              posTrackerRef.current = {
+                ...posTrackerRef.current,
+                posMs: 0,
+                durMs: ev.payload.track?.durationMs ?? 0,
+                trackId: nextId,
+                updatedAtPerfMs: performance.now(),
+              };
+            }
+          }
+          dispatch({ type: "domainEvent", event: ev });
         });
         await refreshPrimaryLists();
       } catch (err: unknown) {
@@ -144,6 +403,16 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       if (searchTimerRef.current !== null) {
         window.clearTimeout(searchTimerRef.current);
       }
+      if (volumePending.timer !== null) {
+        window.clearTimeout(volumePending.timer);
+      }
+      if (dspPending.timer !== null) {
+        window.clearTimeout(dspPending.timer);
+      }
+      for (const timer of toastTimers.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimers.clear();
     };
   }, [refreshPrimaryLists, reportError]);
 
@@ -151,8 +420,23 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
     if (!state.initialized) {
       return;
     }
+    if (prevLibraryRevisionRef.current === state.libraryRevision) {
+      return;
+    }
+    prevLibraryRevisionRef.current = state.libraryRevision;
     void refreshPrimaryLists();
-  }, [state.libraryRevision, state.sort, refreshPrimaryLists, state.initialized]);
+  }, [state.libraryRevision, refreshPrimaryLists, state.initialized]);
+
+  useEffect(() => {
+    if (!state.initialized) {
+      return;
+    }
+    if (prevSortRef.current === state.sort) {
+      return;
+    }
+    prevSortRef.current = state.sort;
+    void refreshSortedTracks(state.sort);
+  }, [state.sort, refreshSortedTracks, state.initialized]);
 
   useEffect(() => {
     const nav = state.nav;
@@ -193,6 +477,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
       } catch (err: unknown) {
         if (!cancelled) {
+          dispatch({ type: "setDetailLoading", loading: false });
           dispatch({ type: "setStatsLoading", loading: false });
           reportError(err);
         }
@@ -244,19 +529,27 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
   }, [state.lyricsOpen, currentTrackId, state.lrclibEnabled, reportError]);
 
   useEffect(() => {
-    if (state.toast === null) {
-      return;
+    const activeIds = new Set(state.toasts.map((t) => t.id));
+    for (const [id, timer] of toastTimersRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        window.clearTimeout(timer);
+        toastTimersRef.current.delete(id);
+      }
     }
-    const timer = window.setTimeout(() => {
-      dispatch({ type: "clearToast" });
-    }, 5000);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [state.toast]);
+    for (const item of state.toasts) {
+      if (!toastTimersRef.current.has(item.id)) {
+        const timer = window.setTimeout(() => {
+          toastTimersRef.current.delete(item.id);
+          dispatch({ type: "dismissToast", id: item.id });
+        }, TOAST_TTL_MS);
+        toastTimersRef.current.set(item.id, timer);
+      }
+    }
+  }, [state.toasts]);
 
   const runSearch = useCallback(
-    (rawQuery: string) => {
+    (rawQuery: string, limitOverride?: number) => {
+      dispatch({ type: "setSearchQuery", query: rawQuery });
       const normalized = normalizeSearchQuery(rawQuery);
       if (searchTimerRef.current !== null) {
         window.clearTimeout(searchTimerRef.current);
@@ -269,16 +562,21 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           tracks: [],
           albums: [],
           artists: [],
+          searchLimit: INITIAL_SEARCH_LIMIT,
         });
+        if (stateRef.current.nav.kind === "search") {
+          dispatch({ type: "setNav", nav: { kind: "songs" } });
+        }
         return;
       }
 
-      dispatch({ type: "setSearchLoading", query: normalized });
+      const limit = limitOverride ?? INITIAL_SEARCH_LIMIT;
+      dispatch({ type: "setSearchLoading", query: normalized, limit });
       dispatch({ type: "setNav", nav: { kind: "search", query: normalized } });
 
       searchTimerRef.current = window.setTimeout(() => {
         void Promise.all([
-          twilitIpc.librarySearch(normalized, SEARCH_LIMIT),
+          twilitIpc.librarySearch(normalized, limit),
           twilitIpc.librarySearchAlbums(normalized, 36),
           twilitIpc.librarySearchArtists(normalized, 36),
         ])
@@ -289,6 +587,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
               tracks,
               albums,
               artists,
+              searchLimit: limit,
             });
           })
           .catch(reportError);
@@ -297,8 +596,42 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
     [reportError],
   );
 
+  const flushVolumeIpc = useCallback(() => {
+    const pending = volumePendingRef.current;
+    if (pending.timer !== null) {
+      window.clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    const targetVol = pending.volume;
+    const unmute = pending.unmute;
+    pending.unmute = false;
+
+    volumeChainRef.current = volumeChainRef.current
+      .then(async () => {
+        if (unmute) {
+          await twilitIpc.audioSetMute(false);
+        }
+        await twilitIpc.audioSetVolume(targetVol);
+      })
+      .catch(async (err: unknown) => {
+        reportError(err);
+        try {
+          const snap = await twilitIpc.audioSnapshot();
+          dispatch({ type: "setSnapshot", snapshot: snap });
+        } catch {
+          // Already reported above.
+        }
+      });
+  }, [reportError]);
+
   const actions = useMemo<TwilitActions>(
     () => ({
+      toggleSidebar(collapsed) {
+        dispatch({
+          type: "toggleSidebar",
+          ...(collapsed !== undefined ? { collapsed } : {}),
+        });
+      },
       setNav(nav) {
         dispatch({ type: "setNav", nav });
       },
@@ -329,8 +662,8 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           ...(openFlag !== undefined ? { open: openFlag } : {}),
         });
       },
-      dismissToast() {
-        dispatch({ type: "clearToast" });
+      dismissToast(id) {
+        dispatch({ type: "dismissToast", ...(id !== undefined ? { id } : {}) });
       },
       async playTracks(trackIds, startIndex) {
         if (trackIds.length === 0) {
@@ -347,11 +680,23 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           return;
         }
         try {
+          dispatch({ type: "setOptimisticControls", shuffle: true });
           await twilitIpc.audioSetShuffle(true);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
           const randomStart = Math.floor(Math.random() * trackIds.length);
           await twilitIpc.libraryPlayTrackIds(trackIds, randomStart);
+        } catch (err: unknown) {
+          reportError(err);
+        }
+      },
+      async playAlbum(albumId) {
+        try {
+          const tracks = await twilitIpc.libraryGetAlbumTracks(albumId);
+          if (tracks.length > 0) {
+            await twilitIpc.libraryPlayTrackIds(
+              tracks.map((t) => t.id),
+              0,
+            );
+          }
         } catch (err: unknown) {
           reportError(err);
         }
@@ -386,9 +731,8 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           return;
         }
         try {
+          dispatch({ type: "setOptimisticControls", shuffle: true });
           await twilitIpc.audioSetShuffle(true);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
           const randomStart = Math.floor(Math.random() * tracks.length);
           await twilitIpc.onlinePlayTracks(tracks, randomStart);
         } catch (err: unknown) {
@@ -432,9 +776,53 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
       },
       async seekMs(positionMs) {
+        const dur = stateRef.current.snapshot.durationMs;
+        const clamped =
+          dur > 0
+            ? Math.min(dur, Math.max(0, Math.round(positionMs)))
+            : Math.max(0, Math.round(positionMs));
+        pendingSeekRef.current = {
+          targetMs: clamped,
+          expiresAtMs: Date.now() + 750,
+        };
+        posTrackerRef.current = {
+          ...posTrackerRef.current,
+          posMs: clamped,
+          updatedAtPerfMs: performance.now(),
+        };
+        dispatch({ type: "setOptimisticSeek", positionMs: clamped });
         try {
-          await twilitIpc.audioSeek(positionMs);
+          await twilitIpc.audioSeek(clamped);
         } catch (err: unknown) {
+          pendingSeekRef.current = null;
+          reportError(err);
+        }
+      },
+      async seekRelative(deltaMs) {
+        const tracker = posTrackerRef.current;
+        const basePos =
+          tracker.playbackState === "playing"
+            ? tracker.posMs + Math.max(0, performance.now() - tracker.updatedAtPerfMs)
+            : tracker.posMs;
+        const target =
+          tracker.durMs > 0
+            ? Math.min(tracker.durMs, Math.max(0, basePos + deltaMs))
+            : Math.max(0, basePos + deltaMs);
+        const clamped = Math.round(target);
+        pendingSeekRef.current = {
+          targetMs: clamped,
+          expiresAtMs: Date.now() + 750,
+        };
+        posTrackerRef.current = {
+          ...posTrackerRef.current,
+          posMs: clamped,
+          updatedAtPerfMs: performance.now(),
+        };
+        dispatch({ type: "setOptimisticSeek", positionMs: clamped });
+        try {
+          await twilitIpc.audioSeek(clamped);
+        } catch (err: unknown) {
+          pendingSeekRef.current = null;
           reportError(err);
         }
       },
@@ -459,21 +847,37 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           reportError(err);
         }
       },
-      async setVolume(volume) {
-        try {
-          await twilitIpc.audioSetVolume(volume);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
-        } catch (err: unknown) {
-          reportError(err);
+      async setVolume(volume, options) {
+        const clamped = Math.min(1.5, Math.max(0, volume));
+        const shouldUnmute = Boolean(
+          options?.unmuteIfNeeded &&
+            (stateRef.current.snapshot.muted || volumePendingRef.current.unmute) &&
+            clamped > 0,
+        );
+        dispatch({
+          type: "setOptimisticControls",
+          volume: clamped,
+          ...(shouldUnmute ? { muted: false } : {}),
+        });
+        volumePendingRef.current.volume = clamped;
+        if (shouldUnmute) {
+          volumePendingRef.current.unmute = true;
         }
+        if (options?.immediate === true) {
+          flushVolumeIpc();
+        } else if (volumePendingRef.current.timer === null) {
+          volumePendingRef.current.timer = window.setTimeout(
+            flushVolumeIpc,
+            VOLUME_THROTTLE_MS,
+          );
+        }
+        await volumeChainRef.current;
       },
       async toggleMute() {
         try {
           const next = !stateRef.current.snapshot.muted;
+          dispatch({ type: "setOptimisticControls", muted: next });
           await twilitIpc.audioSetMute(next);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -481,9 +885,8 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       async cycleRepeat() {
         try {
           const next = nextRepeatMode(stateRef.current.snapshot.repeatMode);
+          dispatch({ type: "setOptimisticControls", repeatMode: next });
           await twilitIpc.audioSetRepeat(next);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -491,17 +894,20 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       async toggleShuffle() {
         try {
           const next = !stateRef.current.snapshot.shuffle;
+          dispatch({ type: "setOptimisticControls", shuffle: next });
           await twilitIpc.audioSetShuffle(next);
-          const snap = await twilitIpc.audioSnapshot();
-          dispatch({ type: "setSnapshot", snapshot: snap });
         } catch (err: unknown) {
           reportError(err);
         }
       },
       async toggleLiked(trackId, currentlyLiked) {
+        const nextLiked = !currentlyLiked;
         try {
-          await twilitIpc.librarySetLiked(trackId, !currentlyLiked);
-          dispatch({ type: "bumpLibraryRevision" });
+          await twilitIpc.librarySetLiked(trackId, nextLiked);
+          dispatch({ type: "trackLikedUpdated", trackId, liked: nextLiked });
+          if (stateRef.current.smartPlaylists.length > 0) {
+            void refreshSmartPlaylistsOnly();
+          }
         } catch (err: unknown) {
           reportError(err);
         }
@@ -542,10 +948,15 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
         try {
           const created = await twilitIpc.playlistCreate(clean);
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshPlaylistsOnly();
           dispatch({
             type: "setNav",
             nav: { kind: "playlist", playlistId: created.id },
+          });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: `Created playlist "${created.name}"`,
           });
           return created.id;
         } catch (err: unknown) {
@@ -555,8 +966,13 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       },
       async renamePlaylist(playlistId, name) {
         try {
-          await twilitIpc.playlistRename(playlistId, name);
-          dispatch({ type: "bumpLibraryRevision" });
+          const renamed = await twilitIpc.playlistRename(playlistId, name);
+          await refreshPlaylistsOnly();
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: `Renamed playlist to "${renamed.name}"`,
+          });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -570,7 +986,12 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           ) {
             dispatch({ type: "setNav", nav: { kind: "songs" } });
           }
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshPlaylistsOnly();
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "Playlist deleted",
+          });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -578,7 +999,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       async addTrackToPlaylist(playlistId, trackId) {
         try {
           await twilitIpc.playlistAddTrack(playlistId, trackId);
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshPlaylistsOnly();
           dispatch({
             type: "pushToast",
             tone: "info",
@@ -591,7 +1012,12 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       async removeTrackFromPlaylist(playlistId, position) {
         try {
           await twilitIpc.playlistRemoveTrack(playlistId, position);
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshPlaylistsOnly();
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "Removed track from playlist",
+          });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -599,7 +1025,7 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
       async reorderPlaylistTrack(playlistId, fromIndex, toIndex) {
         try {
           await twilitIpc.playlistReorderTrack(playlistId, fromIndex, toIndex);
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshPlaylistsOnly();
         } catch (err: unknown) {
           reportError(err);
         }
@@ -618,7 +1044,13 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           dispatch({ type: "scanStarted" });
           const summary = await twilitIpc.libraryScanAll();
           dispatch({ type: "scanCompleted", summary });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: formatScanSummaryToast(summary),
+          });
         } catch (err: unknown) {
+          dispatch({ type: "bumpLibraryRevision" });
           reportError(err);
         }
       },
@@ -626,6 +1058,11 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         try {
           await twilitIpc.libraryRemoveRoot(path);
           dispatch({ type: "bumpLibraryRevision" });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "Music folder removed",
+          });
         } catch (err: unknown) {
           reportError(err);
         }
@@ -635,11 +1072,27 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           dispatch({ type: "scanStarted" });
           const summary = await twilitIpc.libraryScanAll();
           dispatch({ type: "scanCompleted", summary });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: formatScanSummaryToast(summary),
+          });
         } catch (err: unknown) {
           reportError(err);
         }
       },
       runSearch,
+      searchMore() {
+        const current = stateRef.current.searchResults;
+        if (current.query.length === 0 || current.loading) {
+          return;
+        }
+        const nextLimit = Math.min(5_000, current.searchLimit * 3);
+        runSearch(stateRef.current.searchQuery, nextLimit);
+      },
+      clearSearch() {
+        runSearch("");
+      },
       async setAudiusEnabled(enabled) {
         try {
           const updated = await twilitIpc.providerSetAudiusEnabled(enabled);
@@ -725,14 +1178,32 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           reportError(err);
         }
       },
-      async updateDspSettings(settings) {
+      async updateDspSettings(settings, options) {
         dispatch({ type: "setDspSettings", settings });
-        try {
-          const saved = await twilitIpc.audioUpdateDspSettings(settings);
-          dispatch({ type: "setDspSettings", settings: saved });
-        } catch (err: unknown) {
-          reportError(err);
+        dspPendingRef.current.settings = settings;
+        const flushDsp = () => {
+          if (dspPendingRef.current.timer !== null) {
+            window.clearTimeout(dspPendingRef.current.timer);
+            dspPendingRef.current.timer = null;
+          }
+          const latest = dspPendingRef.current.settings;
+          if (latest === null) {
+            return;
+          }
+          dspPendingRef.current.settings = null;
+          dspChainRef.current = dspChainRef.current
+            .then(async () => {
+              const saved = await twilitIpc.audioUpdateDspSettings(latest);
+              dispatch({ type: "setDspSettings", settings: saved });
+            })
+            .catch(reportError);
+        };
+        if (options?.immediate !== false) {
+          flushDsp();
+        } else if (dspPendingRef.current.timer === null) {
+          dspPendingRef.current.timer = window.setTimeout(flushDsp, 55);
         }
+        await dspChainRef.current;
       },
       async setLrclibEnabled(enabled) {
         try {
@@ -779,11 +1250,16 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
         }
         try {
           const created = await twilitIpc.smartPlaylistCreate(clean, spec);
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshSmartPlaylistsOnly();
           dispatch({ type: "toggleSmartBuilder", open: false });
           dispatch({
             type: "setNav",
             nav: { kind: "smartPlaylist", smartPlaylistId: created.id },
+          });
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: `Created smart playlist "${created.name}"`,
           });
           return created.id;
         } catch (err: unknown) {
@@ -800,13 +1276,24 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
           ) {
             dispatch({ type: "setNav", nav: { kind: "songs" } });
           }
-          dispatch({ type: "bumpLibraryRevision" });
+          await refreshSmartPlaylistsOnly();
+          dispatch({
+            type: "pushToast",
+            tone: "info",
+            text: "Smart playlist deleted",
+          });
         } catch (err: unknown) {
           reportError(err);
         }
       },
     }),
-    [reportError, runSearch],
+    [
+      flushVolumeIpc,
+      refreshPlaylistsOnly,
+      refreshSmartPlaylistsOnly,
+      reportError,
+      runSearch,
+    ],
   );
 
   const value = useMemo<TwilitContextValue>(
@@ -818,3 +1305,5 @@ export function TwilitProvider({ children }: { children: ReactNode }) {
     <TwilitContext.Provider value={value}>{children}</TwilitContext.Provider>
   );
 }
+
+type TwilitUiStateSort = TwilitContextValue["state"]["sort"];

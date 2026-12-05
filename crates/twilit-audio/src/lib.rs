@@ -390,7 +390,7 @@ mod tests {
             sample_rate_hz: 48_000,
             channels: 2,
         };
-        let (mut engine, tap) =
+        let (engine, tap) =
             AudioEngine::new_null(spec, NullOutputMode::FastTap).expect("init null engine");
         let events_rx = engine.subscribe_events();
 
@@ -535,7 +535,7 @@ mod tests {
         assert!(q.set_track_liked(&TrackId("t1".to_owned()), true));
         assert!(q.current().expect("current").track.is_liked);
 
-        let (mut engine, _tap) = AudioEngine::new_null(
+        let (engine, _tap) = AudioEngine::new_null(
             OutputSpec {
                 sample_rate_hz: 48_000,
                 channels: 2,
@@ -654,7 +654,7 @@ mod tests {
         write_synthetic_wav(&wav_a, 48_000, 2, 440.0, 120);
         write_synthetic_wav(&wav_b, 48_000, 2, 660.0, 120);
 
-        let (mut engine, tap) = AudioEngine::new_null(
+        let (engine, tap) = AudioEngine::new_null(
             OutputSpec {
                 sample_rate_hz: 48_000,
                 channels: 2,
@@ -730,7 +730,7 @@ mod tests {
         write_synthetic_wav(&wav_first, 48_000, 2, 440.0, 100);
         write_synthetic_wav(&wav_third, 48_000, 2, 550.0, 100);
 
-        let (mut engine, _tap) = AudioEngine::new_null(
+        let (engine, _tap) = AudioEngine::new_null(
             OutputSpec {
                 sample_rate_hz: 48_000,
                 channels: 2,
@@ -828,5 +828,52 @@ mod tests {
             "cache bytes {total_disk_bytes} exceeded budget {}",
             cache.max_bytes()
         );
+    }
+
+    #[test]
+    fn volume_mute_repeat_and_shuffle_update_immediately_and_emit_controls_changed() {
+        let (engine, _tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+        let events = engine.subscribe_events();
+
+        engine.set_volume(0.42).expect("set volume");
+        engine.set_mute(true).expect("set mute");
+        // Snapshot reflects lock-free DSP updates immediately without waiting for worker sleep.
+        let snap = engine.snapshot();
+        assert!((snap.volume - 0.42).abs() < 0.001);
+        assert!(snap.muted);
+
+        engine.set_repeat(RepeatMode::All).expect("set repeat");
+        engine.set_shuffle(true).expect("set shuffle");
+
+        let mut saw_final_controls = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(DomainEvent::PlaybackControlsChanged {
+                volume,
+                muted,
+                shuffle,
+                repeat_mode,
+            }) = events.recv_timeout(Duration::from_millis(20))
+                && (volume - 0.42).abs() < 0.001
+                && muted
+                && shuffle
+                && repeat_mode == RepeatMode::All
+            {
+                saw_final_controls = true;
+                break;
+            }
+        }
+        assert!(
+            saw_final_controls,
+            "expected authoritative PlaybackControlsChanged events"
+        );
+        engine.shutdown();
     }
 }

@@ -48,21 +48,25 @@ export function SmartPlaylistView({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-6 py-5">
-        <div className="flex items-center gap-4">
-          <div className="flex h-20 w-20 items-center justify-center rounded-xl border border-violet-400/25 bg-violet-500/15 text-violet-300">
+      <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:px-6 sm:py-5">
+        <div className="flex min-w-0 items-center gap-4">
+          <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border border-violet-400/25 bg-violet-500/15 text-violet-300 sm:h-20 sm:w-20">
             <Sparkles className="h-8 w-8" />
           </div>
-          <div>
+          <div className="min-w-0">
             <p className="text-[11px] font-semibold tracking-wider text-violet-300 uppercase">
               Smart Playlist ·{" "}
               {meta.spec.matchAll ? "Match All Rules" : "Match Any Rule"}
             </p>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-white">
+            <h1
+              title={meta.name}
+              className="mt-1 truncate text-xl font-bold tracking-tight text-white sm:text-2xl"
+            >
               {meta.name}
             </h1>
-            <p className="mt-1 text-xs text-zinc-400">
-              {tracks.length} tracks · {formatTotalDuration(totalMs)}
+            <p className="mt-1 text-xs tabular-nums text-zinc-400">
+              {tracks.length} {tracks.length === 1 ? "track" : "tracks"} ·{" "}
+              {formatTotalDuration(totalMs)}
             </p>
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               {meta.spec.rules.map((rule, idx) => (
@@ -117,6 +121,7 @@ export function SmartPlaylistView({
 
       <TrackTable
         tracks={tracks}
+        loading={state.detailLoading}
         emptyState={
           <p className="text-sm text-zinc-500">
             No library tracks currently match this smart playlist&apos;s rules.
@@ -189,6 +194,11 @@ export function SmartPlaylistBuilderModal() {
       role="dialog"
       aria-modal="true"
       aria-label="Create Smart Playlist"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          actions.toggleSmartBuilder(false);
+        }
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
     >
       <form
@@ -207,6 +217,7 @@ export function SmartPlaylistBuilderModal() {
           <button
             type="button"
             aria-label="Close smart playlist builder"
+            title="Close (Escape)"
             onClick={() => {
               actions.toggleSmartBuilder(false);
             }}
@@ -224,6 +235,7 @@ export function SmartPlaylistBuilderModal() {
             <input
               type="text"
               required
+              autoFocus
               value={name}
               onChange={(e) => {
                 setName(e.target.value);

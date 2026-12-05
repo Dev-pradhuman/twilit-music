@@ -1,6 +1,6 @@
 //! Canonical domain events pushed from the Rust coordinator to thin UI listeners.
 
-use crate::{AppError, AudioDspSettings, CanonicalTrack, PlaybackState, QueueItem};
+use crate::{AppError, AudioDspSettings, CanonicalTrack, PlaybackState, QueueItem, RepeatMode};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -18,6 +18,13 @@ pub enum DomainEvent {
     PlaybackStateChanged { state: PlaybackState },
     /// Throttled playback progress update.
     PlaybackPosition { position_ms: u64, duration_ms: u64 },
+    /// Active playback control properties changed (volume, mute, shuffle, or repeat mode).
+    PlaybackControlsChanged {
+        volume: f32,
+        muted: bool,
+        shuffle: bool,
+        repeat_mode: RepeatMode,
+    },
     /// Active playing track changed (or cleared when playback stopped).
     TrackChanged { track: Option<Box<CanonicalTrack>> },
     /// Playback queue contents or cursor index changed.

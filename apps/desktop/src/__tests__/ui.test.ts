@@ -10,6 +10,13 @@ import type {
 } from "../bindings";
 import { ErrorBoundary, ErrorFallback } from "../components/ErrorBoundary";
 import {
+  clearNegativeArtworkCache,
+  configureArtworkForTests,
+  getCachedArtworkUrl,
+  invalidateArtworkUrl,
+  resolveArtworkUrl,
+} from "../lib/artwork";
+import {
   formatDurationMs,
   formatIpcError,
   formatTotalDuration,
@@ -325,5 +332,224 @@ describe("ErrorBoundary and reducer error recovery", () => {
     });
     expect(state.audioAvailable).toBe(true);
     expect(state.snapshot.state).toBe("playing");
+  });
+});
+
+describe("Bug audit regression coverage", () => {
+  it("preserves elapsed position on same-track TrackChanged like-sync and applies PlaybackControlsChanged", () => {
+    let state = createInitialUiState();
+    const t1 = sampleTrack("trk-1", "Obsidian");
+    state = applyDomainEvent(state, {
+      type: "trackChanged",
+      payload: { track: t1 },
+    });
+    state = applyDomainEvent(state, {
+      type: "playbackPosition",
+      payload: { positionMs: 92_400, durationMs: 215_000 },
+    });
+    expect(state.snapshot.positionMs).toBe(92_400);
+
+    // Liking the active track emits TrackChanged for the same ID; progress must NOT reset to 0.
+    state = applyDomainEvent(state, {
+      type: "trackChanged",
+      payload: { track: { ...t1, isLiked: true } },
+    });
+    expect(state.snapshot.positionMs).toBe(92_400);
+    expect(state.snapshot.currentTrack?.isLiked).toBe(true);
+
+    // Switching to a genuinely different track resets position to 0.
+    const t2 = sampleTrack("trk-2", "Horizon");
+    state = applyDomainEvent(state, {
+      type: "trackChanged",
+      payload: { track: t2 },
+    });
+    expect(state.snapshot.positionMs).toBe(0);
+
+    // External MPRIS or engine control changes sync volume, mute, shuffle, and repeat.
+    state = applyDomainEvent(state, {
+      type: "playbackControlsChanged",
+      payload: {
+        volume: 0.65,
+        muted: true,
+        shuffle: true,
+        repeatMode: "one",
+      },
+    });
+    expect(state.snapshot.volume).toBeCloseTo(0.65);
+    expect(state.snapshot.muted).toBe(true);
+    expect(state.snapshot.shuffle).toBe(true);
+    expect(state.snapshot.repeatMode).toBe("one");
+  });
+
+  it("synchronizes trackLikedUpdated across all projections, likedTracks, queue, and currentTrack", () => {
+    let state = createInitialUiState();
+    const track = sampleTrack("trk-sync", "Starlight");
+    state = twilitUiReducer(state, { type: "setTracks", tracks: [track] });
+    state = twilitUiReducer(state, { type: "setAlbumTracks", tracks: [track] });
+    state = twilitUiReducer(state, { type: "setArtistTracks", tracks: [track] });
+    state = twilitUiReducer(state, {
+      type: "setPlaylistTracks",
+      tracks: [track],
+    });
+    state = twilitUiReducer(state, {
+      type: "setSmartPlaylistTracks",
+      tracks: [track],
+    });
+    state = twilitUiReducer(state, {
+      type: "setSearchResults",
+      query: "",
+      tracks: [track],
+      albums: [],
+      artists: [],
+    });
+    state = twilitUiReducer(state, {
+      type: "domainEvent",
+      event: {
+        type: "queueUpdated",
+        payload: {
+          items: [
+            {
+              queueItemId: "qi-1",
+              providerId: track.providerId,
+              externalId: track.externalId,
+              addedByUser: true,
+              track,
+            },
+          ],
+          currentIndex: 0,
+        },
+      },
+    });
+    state = twilitUiReducer(state, {
+      type: "domainEvent",
+      event: { type: "trackChanged", payload: { track } },
+    });
+
+    state = twilitUiReducer(state, {
+      type: "trackLikedUpdated",
+      trackId: track.id,
+      liked: true,
+    });
+    expect(state.tracks[0]?.isLiked).toBe(true);
+    expect(state.albumTracks[0]?.isLiked).toBe(true);
+    expect(state.artistTracks[0]?.isLiked).toBe(true);
+    expect(state.playlistTracks[0]?.isLiked).toBe(true);
+    expect(state.smartPlaylistTracks[0]?.isLiked).toBe(true);
+    expect(state.searchResults.tracks[0]?.isLiked).toBe(true);
+    expect(state.queue[0]?.track.isLiked).toBe(true);
+    expect(state.snapshot.currentTrack?.isLiked).toBe(true);
+    expect(state.likedTracks.map((t) => t.id)).toEqual(["trk-sync"]);
+
+    state = twilitUiReducer(state, {
+      type: "trackLikedUpdated",
+      trackId: track.id,
+      liked: false,
+    });
+    expect(state.tracks[0]?.isLiked).toBe(false);
+    expect(state.queue[0]?.track.isLiked).toBe(false);
+    expect(state.snapshot.currentTrack?.isLiked).toBe(false);
+    expect(state.likedTracks).toHaveLength(0);
+  });
+
+  it("merges paginated track chunks without duplicates, clears stale detail views, and stacks toasts", () => {
+    let state = createInitialUiState();
+    const t1 = sampleTrack("trk-1", "One");
+    const t2 = sampleTrack("trk-2", "Two");
+    const t3 = sampleTrack("trk-3", "Three");
+
+    state = twilitUiReducer(state, { type: "setTracks", tracks: [t1, t2] });
+    state = twilitUiReducer(state, { type: "appendTracks", tracks: [t2, t3] });
+    expect(state.tracks.map((t) => t.id)).toEqual(["trk-1", "trk-2", "trk-3"]);
+
+    state = twilitUiReducer(state, { type: "setAlbumTracks", tracks: [t1] });
+    state = twilitUiReducer(state, {
+      type: "setNav",
+      nav: {
+        kind: "albumDetail",
+        album: {
+          id: "al-next",
+          title: "Next Album",
+          artist: "Artist",
+          year: 2026,
+          trackCount: 3,
+          totalDurationMs: 120_000,
+          artworkHash: null,
+        },
+      },
+    });
+    expect(state.albumTracks).toHaveLength(0);
+    expect(state.detailLoading).toBe(true);
+
+    for (let i = 1; i <= 4; i++) {
+      state = twilitUiReducer(state, {
+        type: "pushToast",
+        tone: "info",
+        text: `Toast ${String(i)}`,
+      });
+    }
+    expect(state.toasts).toHaveLength(3);
+    expect(state.toasts.map((t) => t.text)).toEqual([
+      "Toast 2",
+      "Toast 3",
+      "Toast 4",
+    ]);
+    const middleId = state.toasts[1]?.id;
+    expect(middleId).toBeDefined();
+    if (middleId !== undefined) {
+      state = twilitUiReducer(state, { type: "dismissToast", id: middleId });
+    }
+    expect(state.toasts.map((t) => t.text)).toEqual(["Toast 2", "Toast 4"]);
+    expect(state.toast?.text).toBe("Toast 4");
+  });
+
+  it("microtask-batches artwork IPC lookups, negative-caches misses, and invalidates cleanly", async () => {
+    const batchCalls: string[][] = [];
+    let attempt = 0;
+    configureArtworkForTests(
+      async (hashes) => {
+        attempt += 1;
+        batchCalls.push(hashes);
+        return Promise.resolve(
+          Object.fromEntries(
+            hashes.map((h) => [
+              h,
+              h === "hash_valid" || (attempt > 1 && h === "hash_missing")
+                ? `/cache/${h}.webp`
+                : null,
+            ]),
+          ),
+        );
+      },
+      (p) => `asset://localhost${p}`,
+    );
+
+    const [u1, u1Dup, u2] = await Promise.all([
+      resolveArtworkUrl("hash_valid"),
+      resolveArtworkUrl("hash_valid"),
+      resolveArtworkUrl("hash_missing"),
+    ]);
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]?.slice().sort()).toEqual(["hash_missing", "hash_valid"]);
+    expect(u1).toBe("asset://localhost/cache/hash_valid.webp");
+    expect(u1Dup).toBe(u1);
+    expect(u2).toBeNull();
+    expect(getCachedArtworkUrl("hash_missing")).toBeNull();
+
+    // Negative cache avoids redundant IPC on subsequent renders.
+    expect(await resolveArtworkUrl("hash_missing")).toBeNull();
+    expect(batchCalls).toHaveLength(1);
+
+    // Clearing negative cache on LibraryUpdated allows newly scanned artwork to resolve.
+    clearNegativeArtworkCache();
+    expect(await resolveArtworkUrl("hash_missing")).toBe(
+      "asset://localhost/cache/hash_missing.webp",
+    );
+    expect(batchCalls).toHaveLength(2);
+
+    // Image load error invalidates cached entry across components immediately.
+    invalidateArtworkUrl("hash_valid");
+    expect(getCachedArtworkUrl("hash_valid")).toBeNull();
+
+    configureArtworkForTests(null, null);
   });
 });

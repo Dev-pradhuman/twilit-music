@@ -194,23 +194,22 @@ pub fn scan_single_file(
     let file_size = meta.len();
     let file_mtime_unix = modified_unix_secs(&meta);
 
-    let existing = db.list_track_fingerprints()?;
-    if let Some(fp) = existing.get(&path_str)
-        && fp.file_size == file_size
-        && fp.file_mtime_unix == file_mtime_unix
-    {
-        return Ok((0, 0));
-    }
-
     let file = DiscoveredFile {
         path: canonical,
         path_str: path_str.clone(),
         file_size,
         file_mtime_unix,
     };
-    let prev = existing.get(&path_str);
+
+    let prev = db.get_track_fingerprint_by_path(&path_str)?;
+    if let Some(ref fp) = prev
+        && is_fingerprint_unchanged(fp, &file, artwork_cache_dir)
+    {
+        return Ok((0, 0));
+    }
+
     let now = unix_now_secs();
-    match parse_discovered_file(&file, prev, artwork_cache_dir, now) {
+    match parse_discovered_file(&file, prev.as_ref(), artwork_cache_dir, now) {
         ScanWorkOutcome::Upsert { write, is_update } => {
             db.apply_scan_batch(&[*write], &[])?;
             Ok(if is_update { (0, 1) } else { (1, 0) })

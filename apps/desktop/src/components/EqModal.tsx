@@ -8,8 +8,18 @@ function withBandGain(
   index: number,
   nextVal: number,
 ): EqBandsTuple {
-  const copy: [number, number, number, number, number, number, number, number, number, number] =
-    [...bands];
+  const copy: [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ] = [...bands];
   if (index >= 0 && index < 10) {
     copy[index] = nextVal;
   }
@@ -30,8 +40,8 @@ export function EqModal() {
   const dsp = state.dspSettings;
   const activeRg = state.snapshot.currentTrack?.replayGain ?? null;
 
-  function commitDsp(next: AudioDspSettings) {
-    void actions.updateDspSettings(next);
+  function commitDsp(next: AudioDspSettings, immediate = true) {
+    void actions.updateDspSettings(next, { immediate });
   }
 
   function applyPreset(presetId: EqPreset) {
@@ -66,6 +76,11 @@ export function EqModal() {
       role="dialog"
       aria-modal="true"
       aria-label="Audio DSP and Equalizer Settings"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          actions.toggleDspModal(false);
+        }
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
     >
       <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#111115] shadow-2xl">
@@ -88,6 +103,7 @@ export function EqModal() {
           <button
             type="button"
             aria-label="Close Audio Settings"
+            title="Close (Escape)"
             onClick={() => {
               actions.toggleDspModal(false);
             }}
@@ -101,7 +117,7 @@ export function EqModal() {
           {/* Equalizer section */}
           <div className="rounded-xl border border-white/[0.07] bg-[#141419] p-4">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={() => {
@@ -148,13 +164,40 @@ export function EqModal() {
                   step={0.5}
                   value={dsp.eq.preampDb}
                   onChange={(e) => {
-                    commitDsp({
-                      ...dsp,
-                      eq: {
-                        ...dsp.eq,
-                        preampDb: Number(e.target.value),
+                    commitDsp(
+                      {
+                        ...dsp,
+                        eq: {
+                          ...dsp.eq,
+                          preampDb: Number(e.target.value),
+                        },
                       },
-                    });
+                      false,
+                    );
+                  }}
+                  onMouseUp={(e) => {
+                    commitDsp(
+                      {
+                        ...dsp,
+                        eq: {
+                          ...dsp.eq,
+                          preampDb: Number(e.currentTarget.value),
+                        },
+                      },
+                      true,
+                    );
+                  }}
+                  onTouchEnd={(e) => {
+                    commitDsp(
+                      {
+                        ...dsp,
+                        eq: {
+                          ...dsp.eq,
+                          preampDb: Number(e.currentTarget.value),
+                        },
+                      },
+                      true,
+                    );
                   }}
                   className="w-24 accent-violet-400"
                 />
@@ -184,14 +227,45 @@ export function EqModal() {
                       value={dbVal}
                       onChange={(e) => {
                         const val = Number(e.target.value);
-                        commitDsp({
-                          ...dsp,
-                          eq: {
-                            ...dsp.eq,
-                            enabled: true,
-                            bandsDb: withBandGain(dsp.eq.bandsDb, idx, val),
+                        commitDsp(
+                          {
+                            ...dsp,
+                            eq: {
+                              ...dsp.eq,
+                              enabled: true,
+                              bandsDb: withBandGain(dsp.eq.bandsDb, idx, val),
+                            },
                           },
-                        });
+                          false,
+                        );
+                      }}
+                      onMouseUp={(e) => {
+                        const val = Number(e.currentTarget.value);
+                        commitDsp(
+                          {
+                            ...dsp,
+                            eq: {
+                              ...dsp.eq,
+                              enabled: true,
+                              bandsDb: withBandGain(dsp.eq.bandsDb, idx, val),
+                            },
+                          },
+                          true,
+                        );
+                      }}
+                      onTouchEnd={(e) => {
+                        const val = Number(e.currentTarget.value);
+                        commitDsp(
+                          {
+                            ...dsp,
+                            eq: {
+                              ...dsp.eq,
+                              enabled: true,
+                              bandsDb: withBandGain(dsp.eq.bandsDb, idx, val),
+                            },
+                          },
+                          true,
+                        );
                       }}
                       className="h-24 w-4 cursor-pointer accent-violet-400 [writing-mode:vertical-lr] [direction:rtl]"
                     />
@@ -282,10 +356,31 @@ export function EqModal() {
                   step={500}
                   value={dsp.crossfadeMs}
                   onChange={(e) => {
-                    commitDsp({
-                      ...dsp,
-                      crossfadeMs: Number(e.target.value),
-                    });
+                    commitDsp(
+                      {
+                        ...dsp,
+                        crossfadeMs: Number(e.target.value),
+                      },
+                      false,
+                    );
+                  }}
+                  onMouseUp={(e) => {
+                    commitDsp(
+                      {
+                        ...dsp,
+                        crossfadeMs: Number(e.currentTarget.value),
+                      },
+                      true,
+                    );
+                  }}
+                  onTouchEnd={(e) => {
+                    commitDsp(
+                      {
+                        ...dsp,
+                        crossfadeMs: Number(e.currentTarget.value),
+                      },
+                      true,
+                    );
                   }}
                   className="flex-1 accent-violet-400"
                 />

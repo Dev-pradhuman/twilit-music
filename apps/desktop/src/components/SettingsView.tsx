@@ -18,11 +18,14 @@ export function SettingsView() {
   const audius = state.providers.find((p) => p.id === "audius") ?? null;
   const subsonic = state.providers.find((p) => p.id === "subsonic") ?? null;
 
-  const [serverUrl, setServerUrl] = useState(subsonic?.baseUrl ?? "");
-  const [username, setUsername] = useState(subsonic?.username ?? "");
+  const [serverUrlDraft, setServerUrlDraft] = useState<string | null>(null);
+  const [usernameDraft, setUsernameDraft] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [testingId, setTestingId] = useState<string | null>(null);
   const [savingSubsonic, setSavingSubsonic] = useState(false);
+
+  const serverUrl = serverUrlDraft ?? subsonic?.baseUrl ?? "";
+  const username = usernameDraft ?? subsonic?.username ?? "";
 
   async function handleSaveSubsonic(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -34,6 +37,8 @@ export function SettingsView() {
     });
     setSavingSubsonic(false);
     if (saved) {
+      setServerUrlDraft(null);
+      setUsernameDraft(null);
       setPassword("");
     }
   }
@@ -45,7 +50,7 @@ export function SettingsView() {
   }
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col overflow-y-auto p-6">
+    <section className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 sm:p-6">
       <div className="border-b border-white/[0.06] pb-5">
         <h1 className="text-xl font-semibold tracking-tight text-white">
           Providers &amp; Settings
@@ -243,6 +248,9 @@ export function SettingsView() {
                 <button
                   type="button"
                   onClick={() => {
+                    setServerUrlDraft(null);
+                    setUsernameDraft(null);
+                    setPassword("");
                     void actions.disableSubsonic();
                   }}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#18181d] px-3 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
@@ -268,7 +276,7 @@ export function SettingsView() {
                 required
                 value={serverUrl}
                 onChange={(e) => {
-                  setServerUrl(e.target.value);
+                  setServerUrlDraft(e.target.value);
                 }}
                 placeholder="https://music.example.com"
                 className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#18181d] px-3 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-violet-400/50"
@@ -284,7 +292,7 @@ export function SettingsView() {
                 required
                 value={username}
                 onChange={(e) => {
-                  setUsername(e.target.value);
+                  setUsernameDraft(e.target.value);
                 }}
                 placeholder="listener"
                 className="h-9 w-full rounded-lg border border-white/[0.08] bg-[#18181d] px-3 text-xs text-zinc-100 placeholder-zinc-600 outline-none focus:border-violet-400/50"
@@ -308,7 +316,7 @@ export function SettingsView() {
               />
             </div>
 
-            <div className="sm:col-span-3 flex justify-end pt-1">
+            <div className="flex justify-end pt-1 sm:col-span-3">
               <button
                 type="submit"
                 disabled={savingSubsonic}

@@ -3,7 +3,7 @@
 use crate::LibraryError;
 use crate::db::LibraryDb;
 use crate::metadata::is_supported_audio_extension;
-use crate::scanner::{scan_library, scan_single_file};
+use crate::scanner::{scan_library, scan_roots, scan_single_file};
 use crossbeam_channel::{Receiver, Sender};
 use notify_debouncer_mini::notify::RecursiveMode;
 use notify_debouncer_mini::{DebounceEventResult, DebouncedEventBatch, new_debouncer};
@@ -200,6 +200,23 @@ fn handle_debounced_events(
                     Err(err) => {
                         tracing::debug!(path = %path.display(), error = %err, "watcher scan failed");
                     }
+                }
+            }
+        } else if path.is_dir() {
+            // Index audio inside newly moved or pasted directories without waiting for manual rescan.
+            match scan_roots(
+                db,
+                std::slice::from_ref(path),
+                artwork_cache_dir,
+                false,
+                None,
+            ) {
+                Ok(summary) => {
+                    added = added.saturating_add(summary.added);
+                    updated = updated.saturating_add(summary.updated);
+                }
+                Err(err) => {
+                    tracing::debug!(path = %path.display(), error = %err, "watcher dir scan failed");
                 }
             }
         } else if !path.exists() {

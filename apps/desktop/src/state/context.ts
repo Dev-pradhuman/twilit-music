@@ -11,15 +11,17 @@ import type {
 import type { NavView, TwilitUiState } from "./reducer";
 
 export interface TwilitActions {
+  toggleSidebar: (collapsed?: boolean) => void;
   setNav: (nav: NavView) => void;
   setSort: (sort: TrackSort) => void;
   toggleQueue: (open?: boolean) => void;
   toggleDspModal: (open?: boolean) => void;
   toggleLyrics: (open?: boolean) => void;
   toggleSmartBuilder: (open?: boolean) => void;
-  dismissToast: () => void;
+  dismissToast: (id?: number) => void;
   playTracks: (trackIds: string[], startIndex: number) => Promise<void>;
   playShuffled: (trackIds: string[]) => Promise<void>;
+  playAlbum: (albumId: string) => Promise<void>;
   enqueueTracks: (trackIds: string[], playNext: boolean) => Promise<void>;
   playOnlineTracks: (
     tracks: CanonicalTrack[],
@@ -34,10 +36,14 @@ export interface TwilitActions {
   nextTrack: () => Promise<void>;
   previousTrack: () => Promise<void>;
   seekMs: (positionMs: number) => Promise<void>;
+  seekRelative: (deltaMs: number) => Promise<void>;
   jumpToQueueItem: (index: number) => Promise<void>;
   removeQueueItem: (index: number) => Promise<void>;
   clearQueue: () => Promise<void>;
-  setVolume: (volume: number) => Promise<void>;
+  setVolume: (
+    volume: number,
+    options?: { unmuteIfNeeded?: boolean; immediate?: boolean },
+  ) => Promise<void>;
   toggleMute: () => Promise<void>;
   cycleRepeat: () => Promise<void>;
   toggleShuffle: () => Promise<void>;
@@ -62,7 +68,9 @@ export interface TwilitActions {
   pickAndAddMusicFolder: () => Promise<void>;
   removeMusicFolder: (path: string) => Promise<void>;
   rescanLibrary: () => Promise<void>;
-  runSearch: (query: string) => void;
+  runSearch: (query: string, limitOverride?: number) => void;
+  searchMore: () => void;
+  clearSearch: () => void;
   setAudiusEnabled: (enabled: boolean) => Promise<void>;
   configureSubsonic: (config: SubsonicConfigInput) => Promise<boolean>;
   disableSubsonic: () => Promise<void>;
@@ -70,7 +78,10 @@ export interface TwilitActions {
   selectOnlineProvider: (providerId: string) => void;
   browseOnline: (providerId: string) => Promise<void>;
   searchOnline: (providerId: string, query: string) => Promise<void>;
-  updateDspSettings: (settings: AudioDspSettings) => Promise<void>;
+  updateDspSettings: (
+    settings: AudioDspSettings,
+    options?: { immediate?: boolean },
+  ) => Promise<void>;
   setLrclibEnabled: (enabled: boolean) => Promise<void>;
   refreshTrackLyrics: (trackId: string) => Promise<void>;
   setStatsWindowDays: (windowDays: number | null) => void;

@@ -17,7 +17,6 @@ import {
   Play,
   Plus,
   Trash2,
-  Volume2,
 } from "lucide-react";
 import type { CanonicalTrack } from "../bindings";
 import { formatDurationMs } from "../lib/format";
@@ -31,6 +30,7 @@ interface PlaylistContext {
 interface TrackTableProps {
   tracks: CanonicalTrack[];
   emptyState: ReactNode;
+  loading?: boolean;
   showAlbumColumn?: boolean;
   showTrackNumbers?: boolean;
   playlistContext?: PlaylistContext;
@@ -44,10 +44,37 @@ interface ActiveMenuState {
 }
 
 const ROW_HEIGHT_PX = 56;
+const SKELETON_ROWS = [0, 1, 2, 3, 4, 5];
+
+function EqualizerIndicator({ playing }: { playing: boolean }) {
+  return (
+    <span
+      aria-label={playing ? "Playing" : "Paused"}
+      className="inline-flex h-3.5 items-end gap-[2px]"
+    >
+      <span
+        className={`w-[2.5px] rounded-full bg-violet-400 ${
+          playing ? "twilit-eq-bar-1 h-3" : "h-1.5 opacity-80"
+        }`}
+      />
+      <span
+        className={`w-[2.5px] rounded-full bg-violet-400 ${
+          playing ? "twilit-eq-bar-2 h-3.5" : "h-2.5 opacity-80"
+        }`}
+      />
+      <span
+        className={`w-[2.5px] rounded-full bg-violet-400 ${
+          playing ? "twilit-eq-bar-3 h-2.5" : "h-1.5 opacity-80"
+        }`}
+      />
+    </span>
+  );
+}
 
 export function TrackTable({
   tracks,
   emptyState,
+  loading = false,
   showAlbumColumn = true,
   showTrackNumbers = false,
   playlistContext,
@@ -62,6 +89,8 @@ export function TrackTable({
     [tracks],
   );
   const activeTrackId = state.snapshot.currentTrack?.id ?? null;
+  const isActivelyPlaying =
+    state.snapshot.state === "playing" || state.snapshot.state === "buffering";
 
   function handlePlayAt(index: number) {
     if (hasRemoteTracks) {
@@ -87,16 +116,17 @@ export function TrackTable({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.stopPropagation();
         setMenu(null);
       }
     };
     window.addEventListener("click", closeMenu);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     const scrollEl = scrollParentRef.current;
     scrollEl?.addEventListener("scroll", closeMenu, { passive: true });
     return () => {
       window.removeEventListener("click", closeMenu);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
       scrollEl?.removeEventListener("scroll", closeMenu);
     };
   }, [menu]);
@@ -108,7 +138,7 @@ export function TrackTable({
   ) {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
-    const menuWidth = 220;
+    const menuWidth = 224;
     const menuHeightEstimate = 260;
     const left = Math.max(
       12,
@@ -121,6 +151,27 @@ export function TrackTable({
     setMenu({ track, index, top, left });
   }
 
+  if (loading && tracks.length === 0) {
+    return (
+      <div className="flex-1 space-y-2 overflow-hidden px-4 py-4 sm:px-6">
+        {SKELETON_ROWS.map((idx) => (
+          <div
+            key={idx}
+            className="flex h-12 animate-pulse items-center gap-3 rounded-lg bg-white/[0.03] px-3"
+          >
+            <div className="h-4 w-6 rounded bg-white/[0.06]" />
+            <div className="h-9 w-9 shrink-0 rounded bg-white/[0.07]" />
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <div className="h-3 w-48 max-w-full rounded bg-white/[0.08]" />
+              <div className="h-2.5 w-32 max-w-full rounded bg-white/[0.05]" />
+            </div>
+            <div className="h-3 w-12 rounded bg-white/[0.06]" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   if (tracks.length === 0) {
     return (
       <div className="flex h-full min-h-0 flex-1 items-center justify-center p-6">
@@ -130,21 +181,21 @@ export function TrackTable({
   }
 
   const gridTemplate = showAlbumColumn
-    ? "grid-cols-[44px_minmax(180px,2fr)_minmax(130px,1.2fr)_minmax(140px,1.2fr)_64px_40px_68px_40px]"
-    : "grid-cols-[44px_minmax(220px,2.2fr)_minmax(150px,1.3fr)_64px_40px_68px_40px]";
+    ? "grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.2fr)_36px_54px_36px] md:grid-cols-[44px_minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_38px_58px_38px] lg:grid-cols-[44px_minmax(0,2fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_56px_38px_60px_38px]"
+    : "grid-cols-[40px_minmax(0,2.2fr)_minmax(0,1.3fr)_36px_54px_36px] lg:grid-cols-[44px_minmax(0,2.2fr)_minmax(0,1.3fr)_56px_38px_60px_38px]";
 
   const virtualItems = virtualizer.getVirtualItems();
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       <div
-        className={`grid shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#09090b] px-6 py-2.5 text-[11px] font-medium tracking-wider text-zinc-500 uppercase ${gridTemplate}`}
+        className={`grid shrink-0 items-center gap-2.5 border-b border-white/[0.06] bg-[#09090b] px-4 py-2.5 text-[11px] font-medium tracking-wider text-zinc-500 uppercase sm:gap-3 sm:px-6 ${gridTemplate}`}
       >
         <span className="text-center">#</span>
         <span>Title</span>
         <span>Artist</span>
-        {showAlbumColumn && <span>Album</span>}
-        <span className="text-center">Format</span>
+        {showAlbumColumn && <span className="hidden md:block">Album</span>}
+        <span className="hidden text-center lg:block">Format</span>
         <span className="sr-only">Like</span>
         <span className="text-right">Time</span>
         <span className="sr-only">Actions</span>
@@ -152,7 +203,7 @@ export function TrackTable({
 
       <div
         ref={scrollParentRef}
-        className="min-h-0 flex-1 overflow-y-auto px-3 py-1"
+        className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 py-1 sm:px-3"
       >
         <div
           style={{ height: `${String(virtualizer.getTotalSize())}px` }}
@@ -179,7 +230,7 @@ export function TrackTable({
                 onDoubleClick={() => {
                   handlePlayAt(vRow.index);
                 }}
-                className={`group absolute top-0 left-0 grid w-full items-center gap-3 rounded-lg px-3 transition-colors ${gridTemplate} ${
+                className={`group absolute top-0 left-0 grid w-full items-center gap-2.5 rounded-lg px-2 transition-colors sm:gap-3 sm:px-3 ${gridTemplate} ${
                   isPlayingTrack
                     ? "bg-violet-500/12 text-white"
                     : "hover:bg-white/[0.05]"
@@ -192,11 +243,14 @@ export function TrackTable({
                       handlePlayAt(vRow.index);
                     }}
                     title={`Play ${track.title}`}
+                    aria-label={`Play ${track.title}`}
                     className="flex h-7 w-7 items-center justify-center rounded-md text-xs tabular-nums transition-colors group-hover:bg-white/[0.08]"
                   >
                     {isPlayingTrack ? (
                       <>
-                        <Volume2 className="h-3.5 w-3.5 text-violet-400 group-hover:hidden" />
+                        <span className="flex items-center justify-center group-hover:hidden">
+                          <EqualizerIndicator playing={isActivelyPlaying} />
+                        </span>
                         <Play className="hidden h-3.5 w-3.5 fill-current text-violet-300 group-hover:block" />
                       </>
                     ) : (
@@ -217,8 +271,9 @@ export function TrackTable({
                     sizeClass="h-9 w-9"
                     roundedClass="rounded"
                   />
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p
+                      title={track.title}
                       className={`truncate text-sm font-medium ${
                         isPlayingTrack ? "text-violet-300" : "text-zinc-100"
                       }`}
@@ -231,6 +286,7 @@ export function TrackTable({
                 {track.providerId === "local" ? (
                   <button
                     type="button"
+                    title={track.artist}
                     onClick={() => {
                       void actions.openTrackArtist(track.id);
                     }}
@@ -239,7 +295,10 @@ export function TrackTable({
                     {track.artist}
                   </button>
                 ) : (
-                  <span className="truncate text-left text-sm text-zinc-400">
+                  <span
+                    title={track.artist}
+                    className="truncate text-left text-sm text-zinc-400"
+                  >
                     {track.artist}
                   </span>
                 )}
@@ -248,20 +307,24 @@ export function TrackTable({
                   (track.providerId === "local" ? (
                     <button
                       type="button"
+                      title={track.album}
                       onClick={() => {
                         void actions.openTrackAlbum(track.id);
                       }}
-                      className="truncate text-left text-sm text-zinc-400 transition-colors hover:text-zinc-100 hover:underline"
+                      className="hidden truncate text-left text-sm text-zinc-400 transition-colors hover:text-zinc-100 hover:underline md:block"
                     >
                       {track.album}
                     </button>
                   ) : (
-                    <span className="truncate text-left text-sm text-zinc-400">
+                    <span
+                      title={track.album}
+                      className="hidden truncate text-left text-sm text-zinc-400 md:block"
+                    >
                       {track.album}
                     </span>
                   ))}
 
-                <span className="text-center text-[10px] font-medium tracking-wide text-zinc-500 uppercase">
+                <span className="hidden text-center text-[10px] font-medium tracking-wide text-zinc-500 uppercase lg:block">
                   {track.providerId === "local" ? track.format : track.providerId}
                 </span>
 
@@ -270,13 +333,14 @@ export function TrackTable({
                     <button
                       type="button"
                       aria-label={track.isLiked ? "Unlike track" : "Like track"}
+                      title={track.isLiked ? "Unlike" : "Like"}
                       onClick={() => {
                         void actions.toggleLiked(track.id, track.isLiked);
                       }}
                       className={`rounded-md p-1.5 transition-colors ${
                         track.isLiked
                           ? "text-violet-400 hover:text-violet-300"
-                          : "text-zinc-500 opacity-0 group-hover:opacity-100 hover:text-zinc-200"
+                          : "text-zinc-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-zinc-200"
                       }`}
                     >
                       <Heart
@@ -296,10 +360,11 @@ export function TrackTable({
                   <button
                     type="button"
                     aria-label={`Actions for ${track.title}`}
+                    title="Track actions"
                     onClick={(e) => {
                       handleOpenMenu(e, track, vRow.index);
                     }}
-                    className="rounded-md p-1 text-zinc-400 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-white/[0.08] hover:text-white focus:opacity-100"
+                    className="rounded-md p-1 text-zinc-400 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-white/[0.08] hover:text-white"
                   >
                     <MoreHorizontal className="h-4 w-4" />
                   </button>
@@ -419,7 +484,9 @@ export function TrackTable({
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-zinc-300 hover:bg-white/[0.08]"
                   >
                     <Plus className="h-3 w-3 shrink-0 text-zinc-500" />
-                    <span className="truncate">{pl.name}</span>
+                    <span className="truncate" title={pl.name}>
+                      {pl.name}
+                    </span>
                   </button>
                 ))}
               </div>

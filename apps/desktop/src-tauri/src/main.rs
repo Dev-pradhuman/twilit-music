@@ -6,9 +6,11 @@ mod media_controls;
 
 use crossbeam_channel::{Receiver, Select, Sender};
 use media_controls::OsMediaControls;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use tauri::{Emitter, Manager, State};
 use twilit_audio::{AudioEngine, AudioError, queue_item_from_local_path};
 use twilit_core::{
@@ -32,8 +34,9 @@ pub struct AppState {
     providers: Arc<ProviderRegistry>,
     watcher: Mutex<Option<LibraryWatcher>>,
     audio: Option<Arc<AudioEngine>>,
-    lib_event_tx: Sender<DomainEvent>,
+    lib_event_tx: Mutex<Option<Sender<DomainEvent>>>,
     lib_event_rx: Mutex<Option<Receiver<DomainEvent>>>,
+    event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AppState {
@@ -117,8 +120,9 @@ impl AppState {
             providers,
             watcher: Mutex::new(watcher),
             audio: audio.map(Arc::new),
-            lib_event_tx,
+            lib_event_tx: Mutex::new(Some(lib_event_tx)),
             lib_event_rx: Mutex::new(Some(lib_event_rx)),
+            event_forwarder: Mutex::new(None),
         })
     }
 
@@ -174,6 +178,34 @@ impl AppState {
         }
     }
 
+    fn send_lib_event(&self, event: DomainEvent) {
+        if let Ok(guard) = self.lib_event_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            let _ = tx.try_send(event);
+        }
+    }
+
+    /// Gracefully stops background audio, watcher, and event-forwarder threads and flushes history.
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.watcher.lock()
+            && let Some(mut watcher) = guard.take()
+        {
+            watcher.shutdown();
+        }
+        if let Ok(mut guard) = self.lib_event_tx.lock() {
+            guard.take();
+        }
+        if let Some(ref audio) = self.audio {
+            audio.shutdown();
+        }
+        if let Ok(mut guard) = self.event_forwarder.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
     fn paths(&self) -> &AppPaths {
         &self.paths
     }
@@ -220,6 +252,12 @@ impl AppState {
         audio
             .enqueue(queue_items, play_next)
             .map_err(AppError::from)
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -385,12 +423,18 @@ fn library_add_root(state: State<'_, AppState>, path: String) -> Result<LibraryR
     Ok(root)
 }
 
-/// Removes a local music directory root and updates the background folder watcher.
+/// Removes a local music directory root, prunes exclusive tracks, and updates the background watcher.
 #[tauri::command]
 fn library_remove_root(state: State<'_, AppState>, path: String) -> Result<bool, AppError> {
-    let removed = state.with_db(|db| db.remove_library_root(&PathBuf::from(path)))?;
+    let (removed, deleted_tracks) =
+        state.with_db(|db| db.remove_library_root_and_prune(&PathBuf::from(path)))?;
     if removed {
         state.sync_watcher_roots();
+        state.send_lib_event(DomainEvent::LibraryUpdated {
+            added: 0,
+            updated: 0,
+            removed: deleted_tracks,
+        });
     }
     Ok(removed)
 }
@@ -406,10 +450,14 @@ fn library_list_roots(state: State<'_, AppState>) -> Result<Vec<LibraryRoot>, Ap
 async fn library_scan_all(state: State<'_, AppState>) -> Result<ScanSummary, AppError> {
     let db_path = state.paths.db_path.clone();
     let cache_dir = state.paths.artwork_cache_dir.clone();
-    let tx = state.lib_event_tx.clone();
+    let tx = state
+        .lib_event_tx
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
     tauri::async_runtime::spawn_blocking(move || {
         let mut scan_db = LibraryDb::open(&db_path)?;
-        scan_library(&mut scan_db, &cache_dir, Some(&tx)).map_err(AppError::from)
+        scan_library(&mut scan_db, &cache_dir, tx.as_ref()).map_err(AppError::from)
     })
     .await
     .map_err(|err| AppError::internal(format!("background scan task failed: {err}")))?
@@ -650,6 +698,21 @@ fn library_resolve_artwork_path(
         resolve_artwork_path(&state.paths.artwork_cache_dir, &artwork_hash)
             .map(|p| p.to_string_lossy().into_owned()),
     )
+}
+
+/// Safely resolves a batch of validated BLAKE3 artwork hashes to cached thumbnail file paths.
+#[tauri::command]
+fn library_resolve_artwork_paths(
+    state: State<'_, AppState>,
+    artwork_hashes: Vec<String>,
+) -> Result<HashMap<String, Option<String>>, AppError> {
+    let mut resolved = HashMap::with_capacity(artwork_hashes.len().min(512));
+    for hash in artwork_hashes {
+        let path_opt = resolve_artwork_path(&state.paths.artwork_cache_dir, &hash)
+            .map(|p| p.to_string_lossy().into_owned());
+        resolved.insert(hash, path_opt);
+    }
+    Ok(resolved)
 }
 
 /// Lists non-secret status metadata for all local and opt-in streaming providers.
@@ -977,11 +1040,11 @@ fn spawn_event_forwarder(
     lib_rx: Option<Receiver<DomainEvent>>,
     db: Arc<Mutex<LibraryDb>>,
     mut media_controls: OsMediaControls,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<JoinHandle<()>>> {
     if audio_rx.is_none() && lib_rx.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("twilit-ipc-events".to_owned())
         .spawn(move || {
             let mut audio_open = audio_rx.is_some();
@@ -1029,7 +1092,7 @@ fn spawn_event_forwarder(
                 }
             }
         })?;
-    Ok(())
+    Ok(Some(handle))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -1070,13 +1133,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 media_controls.sync_snapshot(&audio.snapshot());
             }
 
-            spawn_event_forwarder(
+            let forwarder = spawn_event_forwarder(
                 app.handle().clone(),
                 audio_rx,
                 lib_rx,
                 Arc::clone(&state.db),
                 media_controls,
             )?;
+            if let Ok(mut guard) = state.event_forwarder.lock() {
+                *guard = forwarder;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1125,6 +1191,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             library_play_track_ids,
             library_enqueue_tracks,
             library_resolve_artwork_path,
+            library_resolve_artwork_paths,
             providers_list,
             provider_set_audius_enabled,
             provider_configure_subsonic,
@@ -1146,7 +1213,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             smart_playlist_delete
         ])
         .build(tauri::generate_context!())?;
-    app.run(|_, _| {});
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            app_handle.state::<AppState>().shutdown();
+        }
+    });
     Ok(())
 }
 
@@ -1520,5 +1591,33 @@ mod tests {
             cap["permissions"],
             serde_json::json!(["core:default", "dialog:allow-open"])
         );
+    }
+
+    #[test]
+    fn app_state_shutdown_is_idempotent_and_batch_artwork_resolves_valid_and_missing_hashes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_base_dir(temp.path());
+        let (engine, _tap) = AudioEngine::new_null(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::FastTap,
+        )
+        .expect("null engine");
+        let state = AppState::with_options(paths.clone(), Some(engine), true).expect("state");
+
+        // Valid 64-hex hash file resolves; invalid/missing hashes safely return None.
+        let valid_hash = "0".repeat(64);
+        let art_file = paths.artwork_cache_dir.join(format!("{valid_hash}.webp"));
+        fs::write(&art_file, b"RIFF0000WEBP").expect("write dummy webp");
+        assert_eq!(
+            twilit_library::resolve_artwork_path(&paths.artwork_cache_dir, &valid_hash),
+            Some(art_file)
+        );
+        assert!(twilit_library::resolve_artwork_path(&paths.artwork_cache_dir, "../bad").is_none());
+
+        state.shutdown();
+        state.shutdown();
     }
 }

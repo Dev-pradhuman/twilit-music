@@ -207,24 +207,80 @@ impl LibraryDb {
             .map_err(LibraryError::from)
     }
 
-    /// Removes a configured library root (and any tracks exclusively rooted under it if requested separately).
+    /// Removes a configured library root and prunes tracks exclusively rooted under it.
     pub fn remove_library_root(&mut self, path: &Path) -> Result<bool, LibraryError> {
+        self.remove_library_root_and_prune(path)
+            .map(|(removed, _)| removed)
+    }
+
+    /// Removes a configured library root, prunes orphaned tracks/albums/artists, and returns `(removed_root, deleted_tracks)`.
+    pub fn remove_library_root_and_prune(
+        &mut self,
+        path: &Path,
+    ) -> Result<(bool, u32), LibraryError> {
         let canonical_str = fs::canonicalize(path)
             .map(|p| p.to_string_lossy().into_owned())
             .ok();
         let raw_str = path.to_string_lossy().into_owned();
 
+        let tx = self.conn.transaction()?;
+        let mut candidate_roots: Vec<PathBuf> = vec![path.to_path_buf()];
+        if let Some(ref canon) = canonical_str {
+            candidate_roots.push(PathBuf::from(canon));
+        }
+
         let deleted = match canonical_str {
-            Some(canon) => self.conn.execute(
+            Some(ref canon) => tx.execute(
                 "DELETE FROM library_roots WHERE path = ?1 OR path = ?2",
                 params![canon, raw_str],
             )?,
-            None => self.conn.execute(
+            None => tx.execute(
                 "DELETE FROM library_roots WHERE path = ?1",
                 params![raw_str],
             )?,
         };
-        Ok(deleted > 0)
+        if deleted == 0 {
+            tx.commit()?;
+            return Ok((false, 0));
+        }
+
+        let remaining_roots: Vec<PathBuf> = {
+            let mut stmt = tx.prepare("SELECT path FROM library_roots")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            collect_rows(rows)?.into_iter().map(PathBuf::from).collect()
+        };
+
+        let track_ids_to_delete: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id, file_path FROM tracks WHERE provider_id = 'local'")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, file_path) = row?;
+                let track_path = Path::new(&file_path);
+                let under_removed = candidate_roots.iter().any(|r| track_path.starts_with(r));
+                let under_remaining = remaining_roots.iter().any(|r| track_path.starts_with(r));
+                if under_removed && !under_remaining {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+
+        let mut deleted_tracks: u32 = 0;
+        for tid in &track_ids_to_delete {
+            let changed = tx.execute("DELETE FROM tracks WHERE id = ?1", params![tid])?;
+            if changed > 0 {
+                deleted_tracks = deleted_tracks.saturating_add(1);
+            }
+        }
+        if deleted_tracks > 0 {
+            prune_orphan_albums_and_artists(&tx)?;
+        }
+        tx.commit()?;
+        Ok((true, deleted_tracks))
     }
 
     /// Lists all configured library roots ordered by creation time.
@@ -285,6 +341,28 @@ impl LibraryDb {
         Ok(map)
     }
 
+    pub(crate) fn get_track_fingerprint_by_path(
+        &self,
+        file_path: &str,
+    ) -> Result<Option<TrackFingerprint>, LibraryError> {
+        self.conn
+            .query_row(
+                "SELECT id, file_size, file_mtime_unix, artwork_hash FROM tracks WHERE file_path = ?1",
+                params![file_path],
+                |row| {
+                    let size_i64: i64 = row.get(1)?;
+                    Ok(TrackFingerprint {
+                        id: row.get(0)?,
+                        file_size: u64::try_from(size_i64).unwrap_or(0),
+                        file_mtime_unix: row.get(2)?,
+                        artwork_hash: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
     pub(crate) fn apply_scan_batch(
         &mut self,
         upserts: &[ScannedTrackWrite],
@@ -296,6 +374,9 @@ impl LibraryDb {
         }
         for id in delete_ids {
             tx.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+        }
+        if !delete_ids.is_empty() || !upserts.is_empty() {
+            prune_orphan_albums_and_artists(&tx)?;
         }
         tx.commit()?;
         Ok(())
@@ -326,18 +407,26 @@ impl LibraryDb {
 
     /// Removes a track by ID, returning `true` if a row existed and was deleted.
     pub fn delete_track(&mut self, id: &TrackId) -> Result<bool, LibraryError> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM tracks WHERE id = ?1", params![id.as_str()])?;
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute("DELETE FROM tracks WHERE id = ?1", params![id.as_str()])?;
+        if changed > 0 {
+            prune_orphan_albums_and_artists(&tx)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
     /// Removes a track by its `file_path`, returning `true` if a row existed and was deleted.
     pub fn delete_track_by_path(&mut self, file_path: &str) -> Result<bool, LibraryError> {
-        let changed = self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "DELETE FROM tracks WHERE file_path = ?1",
             params![file_path],
         )?;
+        if changed > 0 {
+            prune_orphan_albums_and_artists(&tx)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -1220,20 +1309,152 @@ fn rewrite_playlist_entries(
     Ok(())
 }
 
+fn prune_orphan_albums_and_artists(tx: &Transaction<'_>) -> Result<(), LibraryError> {
+    tx.execute(
+        "DELETE FROM albums
+         WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks WHERE album_id IS NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM artists
+         WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks WHERE artist_id IS NOT NULL)
+           AND id NOT IN (SELECT DISTINCT artist_id FROM albums WHERE artist_id IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn dir_prefix_range(dir: &Path) -> Option<(String, String)> {
+    let raw = dir.to_string_lossy();
+    if raw.is_empty() || raw == "/" || raw == "\\" {
+        return None;
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (sep, next_char) = if raw.contains('\\') && !raw.contains('/') {
+        ('\\', ']')
+    } else {
+        ('/', '0')
+    };
+    Some((format!("{trimmed}{sep}"), format!("{trimmed}{next_char}")))
+}
+
+fn resolve_album_id_in_tx(
+    tx: &Transaction<'_>,
+    track: &CanonicalTrack,
+    track_artist_id: &str,
+) -> Result<String, LibraryError> {
+    let clean_album = track.album.trim();
+    let canonical_album = if clean_album.is_empty() {
+        "Unknown Album"
+    } else {
+        clean_album
+    };
+
+    if let Some(explicit_aa) = track
+        .album_artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let aa_id = upsert_artist(tx, explicit_aa, track.updated_at_unix)?;
+        return upsert_album(
+            tx,
+            canonical_album,
+            &aa_id,
+            track.year,
+            track.artwork_hash.as_deref(),
+            track.updated_at_unix,
+        );
+    }
+
+    if canonical_album != "Unknown Album"
+        && let Some(parent_dir) = Path::new(&track.file_path).parent()
+        && let Some((lower, upper)) = dir_prefix_range(parent_dir)
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, file_path, artist, album, album_artist
+             FROM tracks
+             WHERE id != ?1 AND file_path >= ?2 AND file_path < ?3",
+        )?;
+        let rows = stmt.query_map(params![track.id.as_str(), lower, upper], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+
+        let mut same_dir_siblings = Vec::new();
+        let mut is_compilation = false;
+        let track_artist_clean = track.artist.trim();
+
+        for row in rows {
+            let (sib_id, sib_path, sib_artist, sib_album, sib_album_artist) = row?;
+            if Path::new(&sib_path).parent() != Some(parent_dir) {
+                continue;
+            }
+            if !sib_album.trim().eq_ignore_ascii_case(canonical_album) {
+                continue;
+            }
+            let sib_aa_clean = sib_album_artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let compatible_aa = sib_aa_clean.is_none()
+                || sib_aa_clean.is_some_and(|s| s.eq_ignore_ascii_case("Various Artists"));
+            if !compatible_aa {
+                continue;
+            }
+            if sib_aa_clean.is_some_and(|s| s.eq_ignore_ascii_case("Various Artists"))
+                || !sib_artist.trim().eq_ignore_ascii_case(track_artist_clean)
+            {
+                is_compilation = true;
+            }
+            same_dir_siblings.push(sib_id);
+        }
+
+        if is_compilation {
+            let va_artist_id = upsert_artist(tx, "Various Artists", track.updated_at_unix)?;
+            let va_album_id = upsert_album(
+                tx,
+                canonical_album,
+                &va_artist_id,
+                track.year,
+                track.artwork_hash.as_deref(),
+                track.updated_at_unix,
+            )?;
+            for sib_id in same_dir_siblings {
+                tx.execute(
+                    "UPDATE tracks SET album_id = ?2 WHERE id = ?1",
+                    params![sib_id, va_album_id],
+                )?;
+            }
+            return Ok(va_album_id);
+        }
+    }
+
+    upsert_album(
+        tx,
+        canonical_album,
+        track_artist_id,
+        track.year,
+        track.artwork_hash.as_deref(),
+        track.updated_at_unix,
+    )
+}
+
 fn upsert_track_in_tx(
     tx: &Transaction<'_>,
     track: &CanonicalTrack,
     file_mtime_unix: i64,
 ) -> Result<(), LibraryError> {
     let artist_id = upsert_artist(tx, &track.artist, track.updated_at_unix)?;
-    let album_id = upsert_album(
-        tx,
-        &track.album,
-        &artist_id,
-        track.year,
-        track.artwork_hash.as_deref(),
-        track.updated_at_unix,
-    )?;
+    let album_id = resolve_album_id_in_tx(tx, track, &artist_id)?;
 
     let (rg_track_db, rg_track_peak, rg_album_db, rg_album_peak) = match track.replay_gain {
         Some(rg) => (
@@ -1339,19 +1560,27 @@ fn upsert_artist(
     let digest = blake3_hex(format!("artist:{}", canonical_name.to_lowercase()).as_bytes());
     let candidate_id = format!("ar_{}", digest.get(..16).unwrap_or(&digest));
 
+    if let Some(existing_id) = conn
+        .query_row(
+            "SELECT id FROM artists WHERE id = ?1 OR name = ?2 COLLATE NOCASE LIMIT 1",
+            params![candidate_id, canonical_name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "UPDATE artists SET updated_at_unix = ?2 WHERE id = ?1",
+            params![existing_id, now_unix],
+        )?;
+        return Ok(existing_id);
+    }
+
     conn.execute(
         "INSERT INTO artists (id, name, created_at_unix, updated_at_unix)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(name) DO UPDATE SET updated_at_unix = excluded.updated_at_unix",
+         VALUES (?1, ?2, ?3, ?4)",
         params![candidate_id, canonical_name, now_unix, now_unix],
     )?;
-
-    let existing_id: String = conn.query_row(
-        "SELECT id FROM artists WHERE name = ?1",
-        params![canonical_name],
-        |row| row.get(0),
-    )?;
-    Ok(existing_id)
+    Ok(candidate_id)
 }
 
 fn upsert_album(
@@ -1372,13 +1601,30 @@ fn upsert_album(
         blake3_hex(format!("album:{artist_id}:{}", canonical_title.to_lowercase()).as_bytes());
     let candidate_id = format!("al_{}", digest.get(..16).unwrap_or(&digest));
 
+    if let Some(existing_id) = conn
+        .query_row(
+            "SELECT id FROM albums
+             WHERE id = ?1 OR (artist_id = ?2 AND title = ?3 COLLATE NOCASE)
+             LIMIT 1",
+            params![candidate_id, artist_id, canonical_title],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "UPDATE albums
+             SET year = COALESCE(?2, year),
+                 artwork_hash = COALESCE(?3, artwork_hash),
+                 updated_at_unix = ?4
+             WHERE id = ?1",
+            params![existing_id, year.map(i64::from), artwork_hash, now_unix],
+        )?;
+        return Ok(existing_id);
+    }
+
     conn.execute(
         "INSERT INTO albums (id, title, artist_id, year, artwork_hash, created_at_unix, updated_at_unix)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(title, artist_id) DO UPDATE SET
-            year = COALESCE(excluded.year, albums.year),
-            artwork_hash = COALESCE(excluded.artwork_hash, albums.artwork_hash),
-            updated_at_unix = excluded.updated_at_unix",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             candidate_id,
             canonical_title,
@@ -1389,13 +1635,7 @@ fn upsert_album(
             now_unix
         ],
     )?;
-
-    let existing_id: String = conn.query_row(
-        "SELECT id FROM albums WHERE title = ?1 AND artist_id = ?2",
-        params![canonical_title, artist_id],
-        |row| row.get(0),
-    )?;
-    Ok(existing_id)
+    Ok(candidate_id)
 }
 
 fn sanitize_fts_query(raw: &str) -> Option<String> {

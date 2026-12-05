@@ -233,7 +233,8 @@ fn format_domain_event(event: &DomainEvent) -> Option<String> {
             "[event] ErrorOccurred({}: {})",
             error.code, error.message
         )),
-        DomainEvent::QueueUpdated { .. }
+        DomainEvent::PlaybackControlsChanged { .. }
+        | DomainEvent::QueueUpdated { .. }
         | DomainEvent::LibraryScanProgress { .. }
         | DomainEvent::LibraryUpdated { .. }
         | DomainEvent::DspSettingsUpdated { .. } => None,
@@ -411,10 +412,8 @@ fn run_providers_command(db_path: Option<&Path>) -> Result<String, String> {
         None => LibraryDb::open_in_memory().map_err(|e| format!("open memory db failed: {e}"))?,
     };
     db.migrate().map_err(|e| format!("migration failed: {e}"))?;
-    let cache_dir = tempfile::tempdir()
-        .map_err(|e| format!("tempdir failed: {e}"))?
-        .keep()
-        .join("artwork");
+    let temp_dir = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+    let cache_dir = temp_dir.path().join("artwork");
     let registry = ProviderRegistry::new(
         Arc::new(Mutex::new(db)),
         Arc::new(MemorySecretStore::new()),
@@ -509,7 +508,7 @@ fn run_scan_command(
 }
 
 fn run_play_on_engine(
-    engine: &mut AudioEngine,
+    engine: &AudioEngine,
     files: &[PathBuf],
     seconds: Option<f64>,
     out: &mut dyn Write,
@@ -615,10 +614,10 @@ where
             db_path,
         } => run_scan_command(&dir, query.as_deref(), db_path.as_deref()),
         CliCommand::Play { files, seconds } => {
-            let mut engine = AudioEngine::new_hardware()
+            let engine = AudioEngine::new_hardware()
                 .map_err(|err| format!("failed to initialize audio device: {err}"))?;
             let mut stdout = std::io::stdout();
-            run_play_on_engine(&mut engine, &files, seconds, &mut stdout)?;
+            run_play_on_engine(&engine, &files, seconds, &mut stdout)?;
             Ok(String::new())
         }
     }
@@ -755,7 +754,7 @@ mod tests {
         write_test_wav(&w1, 44_100, 120);
         write_test_wav(&w2, 48_000, 120);
 
-        let (mut engine, _tap) = AudioEngine::new_null(
+        let (engine, _tap) = AudioEngine::new_null(
             OutputSpec {
                 sample_rate_hz: 48_000,
                 channels: 2,
@@ -765,7 +764,7 @@ mod tests {
         .expect("null engine");
 
         let mut buf = Vec::new();
-        run_play_on_engine(&mut engine, &[w1, w2], Some(3.0), &mut buf)
+        run_play_on_engine(&engine, &[w1, w2], Some(3.0), &mut buf)
             .expect("play completes cleanly");
         let output = String::from_utf8(buf).expect("utf8 output");
         assert!(output.contains("TrackChanged(id=local:0:"));

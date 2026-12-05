@@ -1001,4 +1001,112 @@ mod tests {
             .any(|t| t.title.contains("Nocturne"))
         );
     }
+
+    #[test]
+    fn compilation_album_grouping_case_variants_and_root_pruning_work_cleanly() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut db = LibraryDb::open_in_memory().expect("open mem");
+        db.migrate().expect("migrate");
+
+        // 1. Compilation with explicit album_artist unifies into one album across distinct artists.
+        let mut t1 = sample_track("comp-1", "Track One", "Alice", "/music/va_tagged/01.flac");
+        t1.album = "Midnight Anthology".to_owned();
+        t1.album_artist = Some("Various Artists".to_owned());
+
+        let mut t2 = sample_track("comp-2", "Track Two", "Bob", "/music/va_tagged/02.flac");
+        t2.album = "Midnight Anthology".to_owned();
+        t2.album_artist = Some("Various Artists".to_owned());
+        db.upsert_track(&t1).expect("upsert comp-1");
+        db.upsert_track(&t2).expect("upsert comp-2");
+
+        // 2. Compilation without album_artist inside the same directory also unifies under "Various Artists",
+        //    whereas a same-titled album in a DIFFERENT directory stays separate.
+        let mut untagged1 = sample_track(
+            "dir-comp-1",
+            "OST Opening",
+            "Composer One",
+            "/music/ost_bundle/01.flac",
+        );
+        untagged1.album = "Solaris OST".to_owned();
+        untagged1.album_artist = None;
+
+        let mut untagged2 = sample_track(
+            "dir-comp-2",
+            "OST Finale",
+            "Composer Two",
+            "/music/ost_bundle/02.flac",
+        );
+        untagged2.album = "Solaris OST".to_owned();
+        untagged2.album_artist = None;
+
+        let mut separate_dir = sample_track(
+            "sep-1",
+            "Other Release",
+            "Solo Band",
+            "/music/solo_band/01.flac",
+        );
+        separate_dir.album = "Solaris OST".to_owned();
+        separate_dir.album_artist = None;
+
+        db.upsert_track(&untagged1).expect("upsert dir-comp-1");
+        db.upsert_track(&untagged2).expect("upsert dir-comp-2");
+        db.upsert_track(&separate_dir).expect("upsert separate dir");
+
+        let albums = db.list_albums(50, 0).expect("list albums");
+        assert_eq!(albums.len(), 3);
+        let ost_va = albums
+            .iter()
+            .find(|a| a.title == "Solaris OST" && a.artist == "Various Artists")
+            .expect("merged same-directory compilation under Various Artists");
+        assert_eq!(ost_va.track_count, 2);
+        let ost_solo = albums
+            .iter()
+            .find(|a| a.title == "Solaris OST" && a.artist == "Solo Band")
+            .expect("separate directory album kept distinct");
+        assert_eq!(ost_solo.track_count, 1);
+
+        // 3. Capitalization variants of the same artist & album never cause primary-key collisions.
+        let mut cap1 = sample_track("cap-1", "Aerodynamic", "Daft Punk", "/music/dp/01.flac");
+        cap1.album = "Discovery".to_owned();
+        cap1.album_artist = Some("Daft Punk".to_owned());
+        let mut cap2 = sample_track("cap-2", "Digital Love", "daft punk", "/music/dp/02.flac");
+        cap2.album = "discovery".to_owned();
+        cap2.album_artist = Some("daft punk".to_owned());
+        db.upsert_track(&cap1).expect("upsert cap-1");
+        db.upsert_track(&cap2).expect("upsert cap-2");
+        let dp_album = db
+            .list_albums(50, 0)
+            .expect("albums")
+            .into_iter()
+            .find(|a| a.title.eq_ignore_ascii_case("Discovery"))
+            .expect("merged case-variant album");
+        assert_eq!(dp_album.track_count, 2);
+
+        // 4. Removing a configured library root prunes exclusive tracks & orphaned albums/artists.
+        let root_a = temp.path().join("root_a");
+        let root_b = temp.path().join("root_b");
+        fs::create_dir_all(&root_a).expect("mkdir a");
+        fs::create_dir_all(&root_b).expect("mkdir b");
+        write_synthetic_wav(&root_a.join("a.wav"), 44_100, 80);
+        write_synthetic_wav(&root_b.join("b.wav"), 44_100, 80);
+
+        let mut fs_db = LibraryDb::open_in_memory().expect("fs mem");
+        fs_db.migrate().expect("migrate");
+        fs_db.add_library_root(&root_a).expect("add root a");
+        fs_db.add_library_root(&root_b).expect("add root b");
+        let cache_dir = temp.path().join("cache");
+        let summary = scan_library(&mut fs_db, &cache_dir, None).expect("scan both roots");
+        assert_eq!(summary.added, 2);
+
+        let (removed_flag, deleted_count) = fs_db
+            .remove_library_root_and_prune(&root_a)
+            .expect("remove root a");
+        assert!(removed_flag);
+        assert_eq!(deleted_count, 1);
+        let remaining = fs_db
+            .list_tracks(10, 0, TrackSort::TitleAsc)
+            .expect("remaining");
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].file_path.contains("root_b"));
+    }
 }

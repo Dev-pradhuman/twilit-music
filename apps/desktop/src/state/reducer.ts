@@ -11,6 +11,7 @@ import type {
   Playlist,
   ProviderStatus,
   QueueItem,
+  RepeatMode,
   ScanSummary,
   SmartPlaylist,
   TrackLyrics,
@@ -46,6 +47,8 @@ export interface SearchResultsState {
   albums: AlbumSummary[];
   artists: ArtistSummary[];
   loading: boolean;
+  hasMoreTracks: boolean;
+  searchLimit: number;
 }
 
 export interface ToastMessage {
@@ -57,6 +60,8 @@ export interface ToastMessage {
 export interface TwilitUiState {
   initialized: boolean;
   audioAvailable: boolean;
+  sidebarCollapsed: boolean;
+  searchQuery: string;
   nav: NavView;
   sort: TrackSort;
   snapshot: PlaybackSnapshot;
@@ -65,6 +70,8 @@ export interface TwilitUiState {
   albums: AlbumSummary[];
   artists: ArtistSummary[];
   likedTracks: CanonicalTrack[];
+  libraryLoadingMore: boolean;
+  detailLoading: boolean;
   playlists: Playlist[];
   playlistTracks: CanonicalTrack[];
   albumTracks: CanonicalTrack[];
@@ -93,6 +100,7 @@ export interface TwilitUiState {
   onlineTracks: CanonicalTrack[];
   onlineLoading: boolean;
   onlineQuery: string;
+  toasts: ToastMessage[];
   toast: ToastMessage | null;
   nextToastId: number;
   dbHealth: DbHealth | null;
@@ -121,10 +129,14 @@ export const INITIAL_SNAPSHOT: PlaybackSnapshot = {
   currentIndex: null,
 };
 
+const MAX_TOAST_STACK = 3;
+
 export function createInitialUiState(): TwilitUiState {
   return {
     initialized: false,
     audioAvailable: true,
+    sidebarCollapsed: false,
+    searchQuery: "",
     nav: { kind: "songs" },
     sort: "titleAsc",
     snapshot: INITIAL_SNAPSHOT,
@@ -133,6 +145,8 @@ export function createInitialUiState(): TwilitUiState {
     albums: [],
     artists: [],
     likedTracks: [],
+    libraryLoadingMore: false,
+    detailLoading: false,
     playlists: [],
     playlistTracks: [],
     albumTracks: [],
@@ -151,6 +165,8 @@ export function createInitialUiState(): TwilitUiState {
       albums: [],
       artists: [],
       loading: false,
+      hasMoreTracks: false,
+      searchLimit: 200,
     },
     queueOpen: false,
     dspSettings: INITIAL_DSP_SETTINGS,
@@ -172,6 +188,7 @@ export function createInitialUiState(): TwilitUiState {
     onlineTracks: [],
     onlineLoading: false,
     onlineQuery: "",
+    toasts: [],
     toast: null,
     nextToastId: 1,
     dbHealth: null,
@@ -180,13 +197,29 @@ export function createInitialUiState(): TwilitUiState {
 
 export type UiAction =
   | { type: "bootstrap"; snapshot: PlaybackSnapshot; queue: QueueItem[]; dbHealth: DbHealth }
+  | { type: "toggleSidebar"; collapsed?: boolean }
+  | { type: "setSearchQuery"; query: string }
   | { type: "setNav"; nav: NavView }
   | { type: "setSort"; sort: TrackSort }
   | { type: "setSnapshot"; snapshot: PlaybackSnapshot }
+  | { type: "setOptimisticSeek"; positionMs: number }
+  | {
+      type: "setOptimisticControls";
+      volume?: number;
+      muted?: boolean;
+      shuffle?: boolean;
+      repeatMode?: RepeatMode;
+    }
   | { type: "setTracks"; tracks: CanonicalTrack[] }
+  | { type: "appendTracks"; tracks: CanonicalTrack[] }
   | { type: "setAlbums"; albums: AlbumSummary[] }
+  | { type: "appendAlbums"; albums: AlbumSummary[] }
   | { type: "setArtists"; artists: ArtistSummary[] }
+  | { type: "appendArtists"; artists: ArtistSummary[] }
   | { type: "setLikedTracks"; tracks: CanonicalTrack[] }
+  | { type: "appendLikedTracks"; tracks: CanonicalTrack[] }
+  | { type: "setLibraryLoadingMore"; loading: boolean }
+  | { type: "setDetailLoading"; loading: boolean }
   | { type: "setPlaylists"; playlists: Playlist[] }
   | { type: "setPlaylistTracks"; tracks: CanonicalTrack[] }
   | { type: "setAlbumTracks"; tracks: CanonicalTrack[] }
@@ -194,13 +227,14 @@ export type UiAction =
   | { type: "setRoots"; roots: LibraryRoot[] }
   | { type: "scanStarted" }
   | { type: "scanCompleted"; summary: ScanSummary }
-  | { type: "setSearchLoading"; query: string }
+  | { type: "setSearchLoading"; query: string; limit?: number }
   | {
       type: "setSearchResults";
       query: string;
       tracks: CanonicalTrack[];
       albums: AlbumSummary[];
       artists: ArtistSummary[];
+      searchLimit?: number;
     }
   | { type: "toggleQueue"; open?: boolean }
   | { type: "toggleDspModal"; open?: boolean }
@@ -215,6 +249,7 @@ export type UiAction =
   | { type: "setSmartPlaylists"; playlists: SmartPlaylist[] }
   | { type: "setSmartPlaylistTracks"; tracks: CanonicalTrack[] }
   | { type: "toggleSmartBuilder"; open?: boolean }
+  | { type: "trackLikedUpdated"; trackId: string; liked: boolean }
   | { type: "bumpLibraryRevision" }
   | { type: "setProviders"; providers: ProviderStatus[] }
   | { type: "upsertProvider"; provider: ProviderStatus }
@@ -223,8 +258,41 @@ export type UiAction =
   | { type: "setOnlineTracks"; tracks: CanonicalTrack[]; query: string }
   | { type: "setAudioAvailable"; available: boolean }
   | { type: "pushToast"; tone: "error" | "info"; text: string }
+  | { type: "dismissToast"; id?: number }
   | { type: "clearToast" }
   | { type: "domainEvent"; event: DomainEvent };
+
+function pushToastEntry(
+  state: TwilitUiState,
+  tone: "error" | "info",
+  text: string,
+): { toasts: ToastMessage[]; toast: ToastMessage; nextToastId: number } {
+  const entry: ToastMessage = { id: state.nextToastId, tone, text };
+  const toasts = [...state.toasts.slice(-(MAX_TOAST_STACK - 1)), entry];
+  return {
+    toasts,
+    toast: entry,
+    nextToastId: state.nextToastId + 1,
+  };
+}
+
+function appendUniqueById<T extends { id: string }>(
+  existing: T[],
+  incoming: T[],
+): T[] {
+  if (incoming.length === 0) {
+    return existing;
+  }
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 function updateLikedFlag(
   tracks: CanonicalTrack[],
@@ -242,6 +310,24 @@ function updateLikedFlag(
     }
   }
   return changed ? next : tracks;
+}
+
+function updateQueueLikedFlag(
+  queue: QueueItem[],
+  trackId: string,
+  liked: boolean,
+): QueueItem[] {
+  let changed = false;
+  const next: QueueItem[] = [];
+  for (const item of queue) {
+    if (item.track.id === trackId && item.track.isLiked !== liked) {
+      changed = true;
+      next.push({ ...item, track: { ...item.track, isLiked: liked } });
+    } else {
+      next.push(item);
+    }
+  }
+  return changed ? next : queue;
 }
 
 /** Applies canonical Rust `DomainEvent` updates to the UI projection state. */
@@ -270,17 +356,35 @@ export function applyDomainEvent(
         },
       };
 
-    case "trackChanged":
+    case "playbackControlsChanged":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          volume: event.payload.volume,
+          muted: event.payload.muted,
+          shuffle: event.payload.shuffle,
+          repeatMode: event.payload.repeatMode,
+        },
+      };
+
+    case "trackChanged": {
+      const nextTrack = event.payload.track;
+      const sameTrack =
+        nextTrack !== null &&
+        state.snapshot.currentTrack !== null &&
+        state.snapshot.currentTrack.id === nextTrack.id;
       return {
         ...state,
         audioAvailable: true,
         snapshot: {
           ...state.snapshot,
-          currentTrack: event.payload.track,
-          positionMs: 0,
-          durationMs: event.payload.track?.durationMs ?? 0,
+          currentTrack: nextTrack,
+          positionMs: sameTrack ? state.snapshot.positionMs : 0,
+          durationMs: nextTrack?.durationMs ?? 0,
         },
       };
+    }
 
     case "queueUpdated":
       return {
@@ -326,18 +430,11 @@ export function applyDomainEvent(
         dspSettings: event.payload.settings,
       };
 
-    case "errorOccurred": {
-      const toastId = state.nextToastId;
+    case "errorOccurred":
       return {
         ...state,
-        toast: {
-          id: toastId,
-          tone: "error",
-          text: formatIpcError(event.payload.error),
-        },
-        nextToastId: toastId + 1,
+        ...pushToastEntry(state, "error", formatIpcError(event.payload.error)),
       };
-    }
   }
 }
 
@@ -354,28 +451,136 @@ export function twilitUiReducer(
         queue: action.queue,
         dbHealth: action.dbHealth,
       };
-    case "setNav":
-      return { ...state, nav: action.nav };
+    case "toggleSidebar":
+      return {
+        ...state,
+        sidebarCollapsed: action.collapsed ?? !state.sidebarCollapsed,
+      };
+    case "setSearchQuery":
+      return {
+        ...state,
+        searchQuery: action.query,
+      };
+    case "setNav": {
+      const next = action.nav;
+      let albumTracks = state.albumTracks;
+      let artistTracks = state.artistTracks;
+      let playlistTracks = state.playlistTracks;
+      let smartPlaylistTracks = state.smartPlaylistTracks;
+      let detailLoading = false;
+
+      if (
+        next.kind === "albumDetail" &&
+        (state.nav.kind !== "albumDetail" ||
+          state.nav.album.id !== next.album.id)
+      ) {
+        albumTracks = [];
+        detailLoading = true;
+      } else if (
+        next.kind === "artistDetail" &&
+        (state.nav.kind !== "artistDetail" ||
+          state.nav.artist.id !== next.artist.id)
+      ) {
+        artistTracks = [];
+        detailLoading = true;
+      } else if (
+        next.kind === "playlist" &&
+        (state.nav.kind !== "playlist" ||
+          state.nav.playlistId !== next.playlistId)
+      ) {
+        playlistTracks = [];
+        detailLoading = true;
+      } else if (
+        next.kind === "smartPlaylist" &&
+        (state.nav.kind !== "smartPlaylist" ||
+          state.nav.smartPlaylistId !== next.smartPlaylistId)
+      ) {
+        smartPlaylistTracks = [];
+        detailLoading = true;
+      }
+
+      return {
+        ...state,
+        nav: next,
+        albumTracks,
+        artistTracks,
+        playlistTracks,
+        smartPlaylistTracks,
+        detailLoading,
+      };
+    }
     case "setSort":
       return { ...state, sort: action.sort };
     case "setSnapshot":
       return { ...state, snapshot: action.snapshot };
+    case "setOptimisticSeek": {
+      const bounded =
+        state.snapshot.durationMs > 0
+          ? Math.min(state.snapshot.durationMs, Math.max(0, action.positionMs))
+          : Math.max(0, action.positionMs);
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          positionMs: bounded,
+        },
+      };
+    }
+    case "setOptimisticControls":
+      return {
+        ...state,
+        snapshot: {
+          ...state.snapshot,
+          volume: action.volume ?? state.snapshot.volume,
+          muted: action.muted ?? state.snapshot.muted,
+          shuffle: action.shuffle ?? state.snapshot.shuffle,
+          repeatMode: action.repeatMode ?? state.snapshot.repeatMode,
+        },
+      };
     case "setTracks":
       return { ...state, tracks: action.tracks };
+    case "appendTracks":
+      return {
+        ...state,
+        tracks: appendUniqueById(state.tracks, action.tracks),
+      };
     case "setAlbums":
       return { ...state, albums: action.albums };
+    case "appendAlbums":
+      return {
+        ...state,
+        albums: appendUniqueById(state.albums, action.albums),
+      };
     case "setArtists":
       return { ...state, artists: action.artists };
+    case "appendArtists":
+      return {
+        ...state,
+        artists: appendUniqueById(state.artists, action.artists),
+      };
     case "setLikedTracks":
       return { ...state, likedTracks: action.tracks };
+    case "appendLikedTracks":
+      return {
+        ...state,
+        likedTracks: appendUniqueById(state.likedTracks, action.tracks),
+      };
+    case "setLibraryLoadingMore":
+      return { ...state, libraryLoadingMore: action.loading };
+    case "setDetailLoading":
+      return { ...state, detailLoading: action.loading };
     case "setPlaylists":
       return { ...state, playlists: action.playlists };
     case "setPlaylistTracks":
-      return { ...state, playlistTracks: action.tracks };
+      return {
+        ...state,
+        playlistTracks: action.tracks,
+        detailLoading: false,
+      };
     case "setAlbumTracks":
-      return { ...state, albumTracks: action.tracks };
+      return { ...state, albumTracks: action.tracks, detailLoading: false };
     case "setArtistTracks":
-      return { ...state, artistTracks: action.tracks };
+      return { ...state, artistTracks: action.tracks, detailLoading: false };
     case "setRoots":
       return { ...state, roots: action.roots };
     case "scanStarted":
@@ -407,12 +612,14 @@ export function twilitUiReducer(
           ...state.searchResults,
           query: action.query,
           loading: true,
+          ...(action.limit !== undefined ? { searchLimit: action.limit } : {}),
         },
       };
-    case "setSearchResults":
+    case "setSearchResults": {
       if (action.query !== state.searchResults.query && action.query !== "") {
         return state;
       }
+      const nextLimit = action.searchLimit ?? state.searchResults.searchLimit;
       return {
         ...state,
         searchResults: {
@@ -421,8 +628,11 @@ export function twilitUiReducer(
           albums: action.albums,
           artists: action.artists,
           loading: false,
+          searchLimit: nextLimit,
+          hasMoreTracks: action.tracks.length >= nextLimit,
         },
       };
+    }
     case "toggleQueue": {
       const nextOpen = action.open ?? !state.queueOpen;
       return {
@@ -474,12 +684,18 @@ export function twilitUiReducer(
     case "setSmartPlaylists":
       return { ...state, smartPlaylists: action.playlists };
     case "setSmartPlaylistTracks":
-      return { ...state, smartPlaylistTracks: action.tracks };
+      return {
+        ...state,
+        smartPlaylistTracks: action.tracks,
+        detailLoading: false,
+      };
     case "toggleSmartBuilder":
       return {
         ...state,
         smartBuilderOpen: action.open ?? !state.smartBuilderOpen,
       };
+    case "trackLikedUpdated":
+      return applyConfirmedLikeToLists(state, action.trackId, action.liked);
     case "bumpLibraryRevision":
       return {
         ...state,
@@ -547,21 +763,27 @@ export function twilitUiReducer(
     case "pushToast":
       return {
         ...state,
-        toast: {
-          id: state.nextToastId,
-          tone: action.tone,
-          text: action.text,
-        },
-        nextToastId: state.nextToastId + 1,
+        ...pushToastEntry(state, action.tone, action.text),
       };
+    case "dismissToast": {
+      if (action.id === undefined) {
+        return { ...state, toasts: [], toast: null };
+      }
+      const nextToasts = state.toasts.filter((t) => t.id !== action.id);
+      return {
+        ...state,
+        toasts: nextToasts,
+        toast: nextToasts[nextToasts.length - 1] ?? null,
+      };
+    }
     case "clearToast":
-      return { ...state, toast: null };
+      return { ...state, toasts: [], toast: null };
     case "domainEvent":
       return applyDomainEvent(state, action.event);
   }
 }
 
-/** Optimistically mirrors a confirmed like-toggle across visible list projections after Rust persists it. */
+/** Synchronizes a confirmed like-toggle across all track projections, Liked Songs, queue, and active track. */
 export function applyConfirmedLikeToLists(
   state: TwilitUiState,
   trackId: string,
@@ -571,22 +793,57 @@ export function applyConfirmedLikeToLists(
   const albumTracks = updateLikedFlag(state.albumTracks, trackId, liked);
   const artistTracks = updateLikedFlag(state.artistTracks, trackId, liked);
   const playlistTracks = updateLikedFlag(state.playlistTracks, trackId, liked);
+  const smartPlaylistTracks = updateLikedFlag(
+    state.smartPlaylistTracks,
+    trackId,
+    liked,
+  );
   const searchTracks = updateLikedFlag(
     state.searchResults.tracks,
     trackId,
     liked,
   );
+  const onlineTracks = updateLikedFlag(state.onlineTracks, trackId, liked);
+  const queue = updateQueueLikedFlag(state.queue, trackId, liked);
   const currentTrack =
     state.snapshot.currentTrack?.id === trackId
       ? { ...state.snapshot.currentTrack, isLiked: liked }
       : state.snapshot.currentTrack;
 
+  let likedTracks: CanonicalTrack[];
+  if (!liked) {
+    likedTracks = state.likedTracks.filter((t) => t.id !== trackId);
+  } else {
+    const alreadyInLiked = state.likedTracks.some((t) => t.id === trackId);
+    if (alreadyInLiked) {
+      likedTracks = updateLikedFlag(state.likedTracks, trackId, true);
+    } else {
+      const candidate =
+        tracks.find((t) => t.id === trackId) ??
+        albumTracks.find((t) => t.id === trackId) ??
+        artistTracks.find((t) => t.id === trackId) ??
+        playlistTracks.find((t) => t.id === trackId) ??
+        smartPlaylistTracks.find((t) => t.id === trackId) ??
+        searchTracks.find((t) => t.id === trackId) ??
+        queue.find((q) => q.track.id === trackId)?.track ??
+        (currentTrack?.id === trackId ? currentTrack : undefined);
+      likedTracks =
+        candidate !== undefined
+          ? [{ ...candidate, isLiked: true }, ...state.likedTracks]
+          : state.likedTracks;
+    }
+  }
+
   return {
     ...state,
     tracks,
+    likedTracks,
     albumTracks,
     artistTracks,
     playlistTracks,
+    smartPlaylistTracks,
+    queue,
+    onlineTracks,
     searchResults: {
       ...state.searchResults,
       tracks: searchTracks,

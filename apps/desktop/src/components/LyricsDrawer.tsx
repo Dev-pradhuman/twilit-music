@@ -26,7 +26,8 @@ export function LyricsDrawer() {
   const positionMs = useInterpolatedPosition(
     snapshot.positionMs,
     snapshot.durationMs,
-    snapshot.state,
+    lyricsOpen ? snapshot.state : "paused",
+    track?.id ?? null,
   );
 
   const activeIndex = useMemo(() => {
@@ -53,7 +54,7 @@ export function LyricsDrawer() {
   }
 
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col border-l border-white/[0.08] bg-[#111115]">
+    <aside className="flex h-full w-72 shrink-0 flex-col border-l border-white/[0.08] bg-[#111115] max-md:fixed max-md:top-14 max-md:right-0 max-md:bottom-22 max-md:z-40 max-md:shadow-2xl lg:w-88">
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-white/[0.06] px-4">
         <div className="flex items-center gap-2">
           <MicVocal className="h-4 w-4 text-violet-400" />
@@ -85,6 +86,7 @@ export function LyricsDrawer() {
           <button
             type="button"
             aria-label="Close lyrics drawer"
+            title="Close Lyrics (Escape)"
             onClick={() => {
               actions.toggleLyrics(false);
             }}
@@ -134,10 +136,16 @@ export function LyricsDrawer() {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
           <div className="mb-4 border-b border-white/[0.06] pb-3">
-            <p className="truncate text-xs font-semibold text-zinc-100">
+            <p
+              title={track.title}
+              className="truncate text-xs font-semibold text-zinc-100"
+            >
               {track.title}
             </p>
-            <p className="truncate text-[11px] text-zinc-400">
+            <p
+              title={track.artist}
+              className="truncate text-[11px] text-zinc-400"
+            >
               {track.artist}
               {lyrics.synced ? " · Click any line to seek" : " · Plain text"}
             </p>

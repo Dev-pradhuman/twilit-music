@@ -160,6 +160,14 @@ export const twilitIpc = {
       artworkHash,
     });
   },
+  libraryResolveArtworkPaths(
+    artworkHashes: string[],
+  ): Promise<Record<string, string | null>> {
+    return invoke<Record<string, string | null>>(
+      "library_resolve_artwork_paths",
+      { artworkHashes },
+    );
+  },
   playlistList(): Promise<Playlist[]> {
     return invoke<Playlist[]>("playlist_list");
   },
