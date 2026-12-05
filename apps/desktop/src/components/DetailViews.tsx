@@ -2,6 +2,7 @@ import { useState, type SyntheticEvent } from "react";
 import {
   ArrowLeft,
   Check,
+  Download,
   Edit3,
   ListMusic,
   Mic2,
@@ -11,8 +12,13 @@ import {
 } from "lucide-react";
 import type { AlbumSummary, ArtistSummary } from "../bindings";
 import { formatTotalDuration } from "../lib/format";
+import {
+  buildAmbientBackdropStyle,
+  extractUniquePlaylistArtworkHashes,
+} from "../lib/ux";
 import { useTwilitStore } from "../state/context";
 import { ArtworkCover } from "./ArtworkCover";
+import { PlaylistCover } from "./PlaylistCover";
 import { TrackTable } from "./TrackTable";
 
 export function AlbumDetailView({ album }: { album: AlbumSummary }) {
@@ -28,10 +34,18 @@ export function AlbumDetailView({ album }: { album: AlbumSummary }) {
   const displayDurationMs = state.detailLoading
     ? album.totalDurationMs
     : loadedDurationMs;
+  const ambientStyle = buildAmbientBackdropStyle(
+    album.dominantColorHex ?? state.albumTracks[0]?.dominantColorHex,
+    album.secondaryColorHex ?? state.albumTracks[0]?.secondaryColorHex,
+    0.26,
+  );
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 flex-wrap items-end gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:gap-5 sm:px-6 sm:py-5">
+      <div
+        style={ambientStyle}
+        className="flex shrink-0 flex-wrap items-end gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:gap-5 sm:px-6 sm:py-5"
+      >
         <ArtworkCover
           artworkHash={album.artworkHash}
           alt={album.title}
@@ -218,9 +232,13 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="flex shrink-0 flex-wrap items-end justify-between gap-4 border-b border-white/[0.06] bg-gradient-to-b from-[#16161d] to-[#09090b] px-4 py-4 sm:px-6 sm:py-5">
         <div className="flex min-w-0 items-center gap-4">
-          <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-white/[0.1] bg-[#18181d] text-violet-300 sm:h-16 sm:w-16">
-            <ListMusic className="h-7 w-7" />
-          </div>
+          <PlaylistCover
+            hashes={extractUniquePlaylistArtworkHashes(state.playlistTracks, 4)}
+            alt={playlist.name}
+            sizeClass="h-14 w-14 sm:h-16 sm:w-16"
+            roundedClass="rounded-xl"
+            iconClassName="h-7 w-7"
+          />
           <div className="min-w-0">
             {renaming ? (
               <form
@@ -302,6 +320,17 @@ export function PlaylistDetailView({ playlistId }: { playlistId: string }) {
           >
             <Shuffle className="h-3.5 w-3.5" />
             Shuffle
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void actions.exportPlaylistM3u8(playlist.id, playlist.name);
+            }}
+            title="Export as .m3u8 playlist"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#18181d] px-3 text-xs font-medium text-zinc-200 transition-colors hover:bg-[#222229]"
+          >
+            <Download className="h-3.5 w-3.5 text-zinc-400" />
+            Export M3U8
           </button>
           {confirmDelete ? (
             <div className="flex items-center gap-1.5">

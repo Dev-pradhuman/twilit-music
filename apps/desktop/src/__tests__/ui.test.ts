@@ -26,6 +26,11 @@ import {
 } from "../lib/format";
 import { findActiveLyricIndex } from "../lib/lyrics";
 import {
+  computeTrackMultiSelection,
+  extractUniquePlaylistArtworkHashes,
+  resolveContextPanelTransition,
+} from "../lib/ux";
+import {
   applyDomainEvent,
   createInitialUiState,
   twilitUiReducer,
@@ -51,6 +56,8 @@ function sampleTrack(id: string, title: string): CanonicalTrack {
     sampleRateHz: 48_000,
     format: "flac",
     artworkHash: "abcdef0123456789",
+    dominantColorHex: null,
+    secondaryColorHex: null,
     isLiked: false,
     addedAtUnix: 1_700_000_000,
     updatedAtUnix: 1_700_000_000,
@@ -474,6 +481,8 @@ describe("Bug audit regression coverage", () => {
           trackCount: 3,
           totalDurationMs: 120_000,
           artworkHash: null,
+          dominantColorHex: null,
+          secondaryColorHex: null,
         },
       },
     });
@@ -551,5 +560,79 @@ describe("Bug audit regression coverage", () => {
     expect(getCachedArtworkUrl("hash_valid")).toBeNull();
 
     configureArtworkForTests(null, null);
+  });
+
+  it("supports Shift range and Ctrl/Cmd toggle track multi-selection and 2x2 playlist covers", () => {
+    const t1 = { ...sampleTrack("t1", "Alpha"), artworkHash: "h1" };
+    const t2 = { ...sampleTrack("t2", "Beta"), artworkHash: "h1" };
+    const t3 = { ...sampleTrack("t3", "Gamma"), artworkHash: "h2" };
+    const t4 = { ...sampleTrack("t4", "Delta"), artworkHash: "h3" };
+    const t5 = { ...sampleTrack("t5", "Epsilon"), artworkHash: "h4" };
+    const tracks = [t1, t2, t3, t4, t5];
+
+    expect(extractUniquePlaylistArtworkHashes(tracks, 4)).toEqual([
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+    ]);
+
+    let sel = computeTrackMultiSelection([], null, tracks, 1, {
+      ctrlOrMeta: true,
+      shift: false,
+    });
+    expect(sel.selectedIds).toEqual(["t2"]);
+    expect(sel.anchorIndex).toBe(1);
+
+    sel = computeTrackMultiSelection(sel.selectedIds, sel.anchorIndex, tracks, 3, {
+      ctrlOrMeta: false,
+      shift: true,
+    });
+    expect(sel.selectedIds).toEqual(["t2", "t3", "t4"]);
+
+    sel = computeTrackMultiSelection(sel.selectedIds, sel.anchorIndex, tracks, 2, {
+      ctrlOrMeta: true,
+      shift: false,
+    });
+    expect(sel.selectedIds).toEqual(["t2", "t4"]);
+
+    sel = computeTrackMultiSelection(sel.selectedIds, sel.anchorIndex, tracks, 0, {
+      ctrlOrMeta: false,
+      shift: false,
+    });
+    expect(sel.selectedIds).toEqual([]);
+  });
+
+  it("switches unified right context panel tabs cleanly and manages theatre, inspector, and compact state", () => {
+    expect(resolveContextPanelTransition("closed", "queue")).toBe("queue");
+    expect(resolveContextPanelTransition("queue", "queue")).toBe("closed");
+    expect(resolveContextPanelTransition("queue", "info")).toBe("info");
+    expect(resolveContextPanelTransition("info", "closed")).toBe("closed");
+
+    let state = createInitialUiState();
+    state = twilitUiReducer(state, {
+      type: "setContextPanel",
+      tab: "info",
+      toggle: true,
+    });
+    expect(state.contextPanel).toBe("info");
+    expect(state.queueOpen).toBe(false);
+    expect(state.lyricsOpen).toBe(false);
+
+    state = twilitUiReducer(state, {
+      type: "setContextPanel",
+      tab: "queue",
+      toggle: true,
+    });
+    expect(state.contextPanel).toBe("queue");
+    expect(state.queueOpen).toBe(true);
+
+    const track = sampleTrack("t-inspect", "Deep Inspect");
+    state = twilitUiReducer(state, { type: "openTrackInspector", track });
+    expect(state.inspectorTrack?.id).toBe("t-inspect");
+    state = twilitUiReducer(state, { type: "toggleTheatre", open: true });
+    expect(state.theatreOpen).toBe(true);
+    state = twilitUiReducer(state, { type: "toggleCompactMode", compact: true });
+    expect(state.compactMode).toBe(true);
   });
 });

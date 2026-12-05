@@ -6,7 +6,7 @@ use crate::cache::blake3_hex;
 use crate::migrations::{current_schema_version, run_migrations};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -21,6 +21,7 @@ use twilit_core::{
 static PLAYLIST_SEQ: AtomicU64 = AtomicU64::new(0);
 const DSP_SETTINGS_KEY: &str = "audio.dsp_settings";
 const LRCLIB_ENABLED_KEY: &str = "lyrics.lrclib_enabled";
+const AUTOPLAY_RADIO_ENABLED_KEY: &str = "playback.autoplay_radio_enabled";
 
 pub(crate) const TRACK_COLUMNS: &str = "
     t.id, t.provider_id, t.external_id, t.title, t.artist, t.album,
@@ -29,7 +30,8 @@ pub(crate) const TRACK_COLUMNS: &str = "
     t.sample_rate_hz, t.format, t.added_at_unix, t.updated_at_unix,
     t.artwork_hash, t.is_liked,
     t.replaygain_track_db, t.replaygain_track_peak,
-    t.replaygain_album_db, t.replaygain_album_peak
+    t.replaygain_album_db, t.replaygain_album_peak,
+    t.dominant_color_hex, t.secondary_color_hex
 ";
 
 /// SQLite health and schema diagnostic snapshot exposed over CLI and desktop IPC.
@@ -99,6 +101,7 @@ pub(crate) struct TrackFingerprint {
     pub file_size: u64,
     pub file_mtime_unix: i64,
     pub artwork_hash: Option<String>,
+    pub has_colors: bool,
 }
 
 /// Track payload plus filesystem mtime ready for batched SQLite upsert.
@@ -319,18 +322,27 @@ impl LibraryDb {
         &self,
     ) -> Result<HashMap<String, TrackFingerprint>, LibraryError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, file_path, file_size, file_mtime_unix, artwork_hash FROM tracks",
+            "SELECT
+                id,
+                file_path,
+                file_size,
+                file_mtime_unix,
+                artwork_hash,
+                (COALESCE(dominant_color_hex, '') != '' AND COALESCE(secondary_color_hex, '') != '') AS has_colors
+             FROM tracks",
         )?;
         let mut map = HashMap::new();
         let rows = stmt.query_map([], |row| {
             let file_path: String = row.get(1)?;
             let size_i64: i64 = row.get(2)?;
             let mtime: i64 = row.get(3)?;
+            let has_colors_i64: i64 = row.get(5)?;
             let fp = TrackFingerprint {
                 id: row.get(0)?,
                 file_size: u64::try_from(size_i64).unwrap_or(0),
                 file_mtime_unix: mtime,
                 artwork_hash: row.get(4)?,
+                has_colors: has_colors_i64 != 0,
             };
             Ok((file_path, fp))
         })?;
@@ -347,15 +359,23 @@ impl LibraryDb {
     ) -> Result<Option<TrackFingerprint>, LibraryError> {
         self.conn
             .query_row(
-                "SELECT id, file_size, file_mtime_unix, artwork_hash FROM tracks WHERE file_path = ?1",
+                "SELECT
+                    id,
+                    file_size,
+                    file_mtime_unix,
+                    artwork_hash,
+                    (COALESCE(dominant_color_hex, '') != '' AND COALESCE(secondary_color_hex, '') != '') AS has_colors
+                 FROM tracks WHERE file_path = ?1",
                 params![file_path],
                 |row| {
                     let size_i64: i64 = row.get(1)?;
+                    let has_colors_i64: i64 = row.get(4)?;
                     Ok(TrackFingerprint {
                         id: row.get(0)?,
                         file_size: u64::try_from(size_i64).unwrap_or(0),
                         file_mtime_unix: row.get(2)?,
                         artwork_hash: row.get(3)?,
+                        has_colors: has_colors_i64 != 0,
                     })
                 },
             )
@@ -479,7 +499,9 @@ impl LibraryDb {
                 al.year,
                 COUNT(t.id) AS track_count,
                 COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms,
-                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash
+                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash,
+                MAX(t.dominant_color_hex) AS dominant_color_hex,
+                MAX(t.secondary_color_hex) AS secondary_color_hex
              FROM albums al
              JOIN tracks t ON t.album_id = al.id
              LEFT JOIN artists ar ON ar.id = al.artist_id
@@ -507,7 +529,9 @@ impl LibraryDb {
                 al.year,
                 COUNT(t.id) AS track_count,
                 COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms,
-                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash
+                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash,
+                MAX(t.dominant_color_hex) AS dominant_color_hex,
+                MAX(t.secondary_color_hex) AS secondary_color_hex
              FROM albums al
              JOIN tracks t ON t.album_id = al.id
              LEFT JOIN artists ar ON ar.id = al.artist_id
@@ -540,7 +564,9 @@ impl LibraryDb {
                 al.year,
                 COUNT(t.id) AS track_count,
                 COALESCE(SUM(t.duration_ms), 0) AS total_duration_ms,
-                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash
+                COALESCE(al.artwork_hash, MAX(t.artwork_hash)) AS artwork_hash,
+                MAX(t.dominant_color_hex) AS dominant_color_hex,
+                MAX(t.secondary_color_hex) AS secondary_color_hex
              FROM albums al
              JOIN tracks t ON t.album_id = al.id
              LEFT JOIN artists ar ON ar.id = al.artist_id
@@ -777,6 +803,34 @@ impl LibraryDb {
             created_at_unix: now,
             updated_at_unix: now,
         })
+    }
+
+    /// Fetches a single playlist summary by ID.
+    pub fn get_playlist(&self, playlist_id: &PlaylistId) -> Result<Option<Playlist>, LibraryError> {
+        self.conn
+            .query_row(
+                "SELECT
+                    p.id, p.name, p.description, COUNT(pt.track_id) AS track_count,
+                    p.created_at_unix, p.updated_at_unix
+                 FROM playlists p
+                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 WHERE p.id = ?1
+                 GROUP BY p.id",
+                params![playlist_id.as_str()],
+                |row| {
+                    let count_i64: i64 = row.get(3)?;
+                    Ok(Playlist {
+                        id: PlaylistId(row.get(0)?),
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        track_count: u32::try_from(count_i64).unwrap_or(0),
+                        created_at_unix: row.get(4)?,
+                        updated_at_unix: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(LibraryError::from)
     }
 
     /// Lists all local playlists with their live track counts.
@@ -1189,6 +1243,88 @@ impl LibraryDb {
         Ok(enabled)
     }
 
+    /// Returns whether local Track Radio autoplay on queue completion is enabled.
+    pub fn is_autoplay_radio_enabled(&self) -> Result<bool, LibraryError> {
+        Ok(self
+            .get_setting(AUTOPLAY_RADIO_ENABLED_KEY)?
+            .is_some_and(|v| v == "true" || v == "1"))
+    }
+
+    /// Persists the local Track Radio autoplay toggle into SQLite `app_settings`.
+    pub fn set_autoplay_radio_enabled(&mut self, enabled: bool) -> Result<bool, LibraryError> {
+        self.set_setting(
+            AUTOPLAY_RADIO_ENABLED_KEY,
+            if enabled { "true" } else { "false" },
+        )?;
+        Ok(enabled)
+    }
+
+    /// Generates up to `limit` local radio recommendations seeded from `seed_track`,
+    /// excluding `seed_track.id` and all `exclude_ids`, ranked by genre, artist, era, and mood fit.
+    pub fn generate_track_radio(
+        &self,
+        seed_track: &CanonicalTrack,
+        exclude_ids: &[TrackId],
+        limit: usize,
+    ) -> Result<Vec<CanonicalTrack>, LibraryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut excluded: HashSet<String> = HashSet::with_capacity(exclude_ids.len() + 1);
+        excluded.insert(seed_track.id.as_str().to_owned());
+        for id in exclude_ids {
+            excluded.insert(id.as_str().to_owned());
+        }
+
+        let sql = format!("SELECT {TRACK_COLUMNS} FROM tracks t WHERE t.id != ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![seed_track.id.as_str()], row_to_track)?;
+
+        let mut scored: Vec<(i64, String, CanonicalTrack)> = Vec::new();
+        for row in rows {
+            let candidate = row?;
+            if excluded.contains(candidate.id.as_str()) {
+                continue;
+            }
+            let score = score_radio_candidate(seed_track, &candidate);
+            let tie = blake3_hex(
+                format!("{}:{}", seed_track.id.as_str(), candidate.id.as_str()).as_bytes(),
+            );
+            scored.push((score, tie, candidate));
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Favor artist variety first (at most 2 tracks per primary artist), then fill if needed.
+        let mut selected: Vec<CanonicalTrack> = Vec::with_capacity(limit.min(scored.len()));
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        let mut deferred: Vec<CanonicalTrack> = Vec::new();
+
+        for (_, _, candidate) in scored {
+            if selected.len() >= limit {
+                break;
+            }
+            let artist_key = candidate.artist.trim().to_ascii_lowercase();
+            let count = artist_counts.get(&artist_key).copied().unwrap_or(0);
+            if count < 2 {
+                artist_counts.insert(artist_key, count + 1);
+                selected.push(candidate);
+            } else {
+                deferred.push(candidate);
+            }
+        }
+
+        for candidate in deferred {
+            if selected.len() >= limit {
+                break;
+            }
+            selected.push(candidate);
+        }
+
+        Ok(selected)
+    }
+
     pub(crate) const fn conn(&self) -> &Connection {
         &self.conn
     }
@@ -1475,7 +1611,8 @@ fn upsert_track_in_tx(
             added_at_unix, updated_at_unix,
             file_mtime_unix, artwork_hash, is_liked, liked_at_unix,
             replaygain_track_db, replaygain_track_peak,
-            replaygain_album_db, replaygain_album_peak
+            replaygain_album_db, replaygain_album_peak,
+            dominant_color_hex, secondary_color_hex
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10,
@@ -1483,7 +1620,8 @@ fn upsert_track_in_tx(
             ?16, ?17, ?18, ?19,
             ?20, ?21,
             ?22, ?23, ?24, NULL,
-            ?25, ?26, ?27, ?28
+            ?25, ?26, ?27, ?28,
+            ?29, ?30
         )
         ON CONFLICT(id) DO UPDATE SET
             provider_id           = excluded.provider_id,
@@ -1510,7 +1648,9 @@ fn upsert_track_in_tx(
             replaygain_track_db   = excluded.replaygain_track_db,
             replaygain_track_peak = excluded.replaygain_track_peak,
             replaygain_album_db   = excluded.replaygain_album_db,
-            replaygain_album_peak = excluded.replaygain_album_peak",
+            replaygain_album_peak = excluded.replaygain_album_peak,
+            dominant_color_hex    = excluded.dominant_color_hex,
+            secondary_color_hex   = excluded.secondary_color_hex",
         params![
             track.id.as_str(),
             track.provider_id.as_str(),
@@ -1540,6 +1680,8 @@ fn upsert_track_in_tx(
             rg_track_peak,
             rg_album_db,
             rg_album_peak,
+            track.dominant_color_hex,
+            track.secondary_color_hex,
         ],
     )?;
 
@@ -1662,6 +1804,64 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
     }
 }
 
+fn score_radio_candidate(seed: &CanonicalTrack, candidate: &CanonicalTrack) -> i64 {
+    let mut score: i64 = 0;
+
+    if let (Some(sg), Some(cg)) = (seed.genre.as_deref(), candidate.genre.as_deref()) {
+        let sg_clean = sg.trim().to_ascii_lowercase();
+        let cg_clean = cg.trim().to_ascii_lowercase();
+        if !sg_clean.is_empty() && !cg_clean.is_empty() {
+            if sg_clean == cg_clean {
+                score += 60;
+            } else if sg_clean.contains(&cg_clean) || cg_clean.contains(&sg_clean) {
+                score += 28;
+            }
+        }
+    }
+
+    let same_artist = !seed.artist.trim().is_empty()
+        && seed
+            .artist
+            .trim()
+            .eq_ignore_ascii_case(candidate.artist.trim());
+    if same_artist {
+        score += 35;
+    }
+
+    if !seed
+        .album
+        .trim()
+        .eq_ignore_ascii_case(candidate.album.trim())
+    {
+        // Nudge away from queueing the exact same album consecutively when alternatives exist.
+        score += 10;
+    }
+
+    if let (Some(sy), Some(cy)) = (seed.year, candidate.year) {
+        let diff = sy.abs_diff(cy);
+        if diff <= 3 {
+            score += 24;
+        } else if diff <= 7 {
+            score += 14;
+        } else if diff <= 12 {
+            score += 6;
+        }
+    }
+
+    if seed.duration_ms > 0 && candidate.duration_ms > 0 {
+        let delta = seed.duration_ms.abs_diff(candidate.duration_ms);
+        if delta * 4 <= seed.duration_ms {
+            score += 10;
+        }
+    }
+
+    if candidate.is_liked {
+        score += 8;
+    }
+
+    score
+}
+
 fn row_to_library_root(row: &Row<'_>) -> rusqlite::Result<LibraryRoot> {
     let enabled_i64: i64 = row.get(2)?;
     Ok(LibraryRoot {
@@ -1686,6 +1886,8 @@ fn row_to_album_summary(row: &Row<'_>) -> rusqlite::Result<AlbumSummary> {
         track_count: u32::try_from(track_count_i64).unwrap_or(0),
         total_duration_ms: u64::try_from(dur_i64).unwrap_or(0),
         artwork_hash: row.get(6)?,
+        dominant_color_hex: row.get(7)?,
+        secondary_color_hex: row.get(8)?,
     })
 }
 
@@ -1779,6 +1981,8 @@ fn row_to_track_offset(row: &Row<'_>, offset: usize) -> rusqlite::Result<Canonic
             .and_then(|v| u32::try_from(v).ok()),
         format,
         artwork_hash: row.get(offset + 19)?,
+        dominant_color_hex: row.get(offset + 25)?,
+        secondary_color_hex: row.get(offset + 26)?,
         is_liked: liked_i64 != 0,
         added_at_unix: row.get(offset + 17)?,
         updated_at_unix: row.get(offset + 18)?,

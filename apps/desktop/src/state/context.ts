@@ -8,6 +8,7 @@ import type {
   SubsonicConfigInput,
   TrackSort,
 } from "../bindings";
+import type { ContextPanelTab } from "../lib/ux";
 import type { NavView, TwilitUiState } from "./reducer";
 
 export interface TwilitActions {
@@ -15,8 +16,13 @@ export interface TwilitActions {
   setNav: (nav: NavView) => void;
   setSort: (sort: TrackSort) => void;
   toggleQueue: (open?: boolean) => void;
+  setContextPanel: (tab: ContextPanelTab, toggle?: boolean) => void;
   toggleDspModal: (open?: boolean) => void;
   toggleLyrics: (open?: boolean) => void;
+  toggleSignalPathPopover: (open?: boolean) => void;
+  openTrackInspector: (track: CanonicalTrack | null) => void;
+  toggleTheatre: (open?: boolean) => void;
+  toggleCompactMode: (compact?: boolean) => void;
   toggleSmartBuilder: (open?: boolean) => void;
   dismissToast: (id?: number) => void;
   playTracks: (trackIds: string[], startIndex: number) => Promise<void>;
@@ -38,8 +44,17 @@ export interface TwilitActions {
   seekMs: (positionMs: number) => Promise<void>;
   seekRelative: (deltaMs: number) => Promise<void>;
   jumpToQueueItem: (index: number) => Promise<void>;
+  moveQueueItem: (fromIndex: number, toIndex: number) => Promise<void>;
   removeQueueItem: (index: number) => Promise<void>;
   clearQueue: () => Promise<void>;
+  setAutoplayRadio: (enabled: boolean) => Promise<void>;
+  startTrackRadio: (seedTrackId: string, limit?: number) => Promise<void>;
+  exportPlaylistM3u8: (playlistId: string, playlistName: string) => Promise<void>;
+  importPlaylistM3u8: () => Promise<void>;
+  revealInFileManager: (path: string) => Promise<void>;
+  setMinimizeToTray: (enabled: boolean) => Promise<void>;
+  addTracksToPlaylist: (playlistId: string, trackIds: string[]) => Promise<void>;
+  setTracksLiked: (trackIds: string[], liked: boolean) => Promise<void>;
   setVolume: (
     volume: number,
     options?: { unmuteIfNeeded?: boolean; immediate?: boolean },

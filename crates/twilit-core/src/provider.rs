@@ -1,6 +1,6 @@
 //! Pluggable `MusicProvider` trait boundary, lazy `StreamResolver`, and provider config DTOs.
 
-use crate::{CanonicalTrack, CoreError, ProviderId};
+use crate::{CanonicalTrack, CoreError, ProviderId, TrackId};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use ts_rs::TS;
@@ -152,4 +152,15 @@ pub trait MusicProvider: Send + Sync {
 
     /// Lazily resolves a playback stream source right before decoding begins.
     fn resolve_stream(&self, external_id: &str) -> Result<StreamSource, CoreError>;
+}
+
+/// Supplies similar follow-up tracks when a non-looping playback queue reaches its end.
+pub trait AutoplayRadioProvider: Send + Sync {
+    /// Selects up to `limit` follow-up tracks seeded by `seed_track`, excluding `exclude_ids`.
+    fn recommend_next(
+        &self,
+        seed_track: &CanonicalTrack,
+        exclude_ids: &[TrackId],
+        limit: usize,
+    ) -> Result<Vec<CanonicalTrack>, CoreError>;
 }

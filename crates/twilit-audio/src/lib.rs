@@ -99,6 +99,8 @@ mod tests {
             sample_rate_hz: None,
             format: AudioFormat::Wav,
             artwork_hash: None,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 0,
             updated_at_unix: 0,
@@ -873,6 +875,123 @@ mod tests {
         assert!(
             saw_final_controls,
             "expected authoritative PlaybackControlsChanged events"
+        );
+        engine.shutdown();
+    }
+
+    struct MockRadioProvider {
+        next_track: CanonicalTrack,
+    }
+
+    impl twilit_core::AutoplayRadioProvider for MockRadioProvider {
+        fn recommend_next(
+            &self,
+            seed_track: &CanonicalTrack,
+            exclude_ids: &[TrackId],
+            _limit: usize,
+        ) -> Result<Vec<CanonicalTrack>, twilit_core::CoreError> {
+            if seed_track.id == self.next_track.id || exclude_ids.contains(&self.next_track.id) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![self.next_track.clone()])
+        }
+    }
+
+    #[test]
+    fn move_queue_item_reorders_preserving_current_and_updates_signal_path_and_autoplay_radio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_a = dir.path().join("a.wav");
+        let wav_b = dir.path().join("b.wav");
+        let wav_c = dir.path().join("c.wav");
+        let wav_radio = dir.path().join("radio.wav");
+        write_synthetic_wav(&wav_a, 44_100, 2, 220.0, 500);
+        write_synthetic_wav(&wav_b, 48_000, 2, 440.0, 500);
+        write_synthetic_wav(&wav_c, 48_000, 2, 660.0, 500);
+        write_synthetic_wav(&wav_radio, 48_000, 2, 880.0, 500);
+
+        let radio_item = dummy_queue_item("trk-radio", &wav_radio, 500);
+        let provider: std::sync::Arc<dyn twilit_core::AutoplayRadioProvider> =
+            std::sync::Arc::new(MockRadioProvider {
+                next_track: radio_item.track,
+            });
+
+        let (engine, _tap) = AudioEngine::with_null_and_radio(
+            OutputSpec {
+                sample_rate_hz: 48_000,
+                channels: 2,
+            },
+            NullOutputMode::Realtime,
+            std::sync::Arc::new(twilit_core::LocalFileStreamResolver),
+            dir.path().join("stream_cache"),
+            Some(provider),
+            false,
+        )
+        .expect("init null engine with radio");
+
+        let a = dummy_queue_item("trk-a", &wav_a, 500);
+        let b = dummy_queue_item("trk-b", &wav_b, 500);
+        let c = dummy_queue_item("trk-c", &wav_c, 500);
+        engine
+            .play_queue(vec![a, b, c], 1)
+            .expect("play starting at trk-b");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let snap = engine.snapshot();
+            if snap.state == PlaybackState::Playing
+                && snap.current_track.as_ref().map(|t| t.id.as_str()) == Some("trk-b")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().current_index, Some(1));
+
+        let signal = engine.signal_path();
+        assert_eq!(signal.backend, "null");
+        assert_eq!(signal.output_sample_rate_hz, 48_000);
+        assert_eq!(signal.source_sample_rate_hz, Some(48_000));
+        assert_eq!(signal.source_bit_depth, Some(16));
+        assert_eq!(signal.resampler_mode, "Direct Pass-Through");
+
+        // Move index 0 ("trk-a") past current index 1 ("trk-b") -> "trk-b" shifts to index 0!
+        engine.move_queue_item(0, 2).expect("move queue item");
+        let move_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < move_deadline {
+            let q = engine.queue();
+            if q.len() == 3
+                && q[0].track.id.as_str() == "trk-b"
+                && engine.snapshot().current_index == Some(0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ordered: Vec<String> = engine.queue().into_iter().map(|q| q.track.id.0).collect();
+        assert_eq!(ordered, vec!["trk-b", "trk-c", "trk-a"]);
+        assert_eq!(engine.snapshot().current_index, Some(0));
+
+        // Enable Autoplay Radio live and jump to final item ("trk-a") -> appends "trk-radio".
+        assert!(!engine.is_autoplay_radio());
+        engine
+            .set_autoplay_radio(true)
+            .expect("enable autoplay radio");
+        assert!(engine.is_autoplay_radio());
+        engine.jump_to(2).expect("jump to end");
+        let jump_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < jump_deadline {
+            let q = engine.queue();
+            if q.iter().any(|item| item.track.id.as_str() == "trk-radio") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            engine
+                .queue()
+                .iter()
+                .any(|item| item.track.id.as_str() == "trk-radio"),
+            "autoplay radio should automatically enqueue follow-up track at queue tail"
         );
         engine.shutdown();
     }

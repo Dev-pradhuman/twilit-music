@@ -4,4 +4,4 @@ import type { AlbumId } from "./AlbumId";
 /**
  * Summary representation of an indexed or remote album.
  */
-export type AlbumSummary = { id: AlbumId, title: string, artist: string, year: number | null, trackCount: number, totalDurationMs: number, artworkHash: string | null, };
+export type AlbumSummary = { id: AlbumId, title: string, artist: string, year: number | null, trackCount: number, totalDurationMs: number, artworkHash: string | null, dominantColorHex: string | null, secondaryColorHex: string | null, };

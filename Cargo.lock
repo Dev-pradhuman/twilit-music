@@ -5370,7 +5370,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cpal",
@@ -5388,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "twilit-audio",
@@ -5399,7 +5399,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -5413,7 +5413,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "serde_json",
@@ -5431,7 +5431,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-library"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -5454,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "twilit-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "image",
  "keyring",

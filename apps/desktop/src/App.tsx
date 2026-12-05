@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
-import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, Maximize2, X } from "lucide-react";
 import { isEditableTarget } from "./lib/format";
+import { buildAmbientBackdropStyle } from "./lib/ux";
 import { TwilitProvider } from "./state/TwilitProvider";
 import { useTwilitStore } from "./state/context";
 import { AlbumsView } from "./components/AlbumsView";
 import { ArtistsView } from "./components/ArtistsView";
+import { ArtworkCover } from "./components/ArtworkCover";
 import {
   AlbumDetailView,
   ArtistDetailView,
@@ -13,19 +15,21 @@ import {
 import { ExploreView } from "./components/ExploreView";
 import { EqModal } from "./components/EqModal";
 import { FoldersView } from "./components/FoldersView";
-import { LyricsDrawer } from "./components/LyricsDrawer";
 import { NowPlayingBar } from "./components/NowPlayingBar";
-import { QueueDrawer } from "./components/QueueDrawer";
+import { RightContextPanel } from "./components/RightContextPanel";
 import { SearchHeader } from "./components/SearchHeader";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
+import { SignalPathPopover } from "./components/SignalPathPopover";
 import {
   SmartPlaylistBuilderModal,
   SmartPlaylistView,
 } from "./components/SmartPlaylistView";
 import { LikedView, SongsView } from "./components/SongsView";
 import { StatsView } from "./components/StatsView";
+import { TheatreModeView } from "./components/TheatreModeView";
+import { TrackInspectorModal } from "./components/TrackInspectorModal";
 
 function DesktopShell() {
   const { state, actions, searchInputRef } = useTwilitStore();
@@ -46,6 +50,21 @@ function DesktopShell() {
 
       if (e.key === "Escape") {
         const cur = stateRef.current;
+        if (cur.signalPathOpen) {
+          e.preventDefault();
+          actions.toggleSignalPathPopover(false);
+          return;
+        }
+        if (cur.inspectorTrack !== null) {
+          e.preventDefault();
+          actions.openTrackInspector(null);
+          return;
+        }
+        if (cur.theatreOpen) {
+          e.preventDefault();
+          actions.toggleTheatre(false);
+          return;
+        }
         if (cur.smartBuilderOpen) {
           e.preventDefault();
           actions.toggleSmartBuilder(false);
@@ -56,14 +75,9 @@ function DesktopShell() {
           actions.toggleDspModal(false);
           return;
         }
-        if (cur.queueOpen) {
+        if (cur.contextPanel !== "closed") {
           e.preventDefault();
-          actions.toggleQueue(false);
-          return;
-        }
-        if (cur.lyricsOpen) {
-          e.preventDefault();
-          actions.toggleLyrics(false);
+          actions.setContextPanel("closed");
           return;
         }
       }
@@ -99,6 +113,24 @@ function DesktopShell() {
       if (e.key === "m" || e.key === "M") {
         e.preventDefault();
         void actions.toggleMute();
+        return;
+      }
+
+      if (e.key === "q" || e.key === "Q") {
+        e.preventDefault();
+        actions.setContextPanel("queue", true);
+        return;
+      }
+
+      if (e.key === "l" || e.key === "L") {
+        e.preventDefault();
+        actions.setContextPanel("lyrics", true);
+        return;
+      }
+
+      if (e.key === "i" || e.key === "I") {
+        e.preventDefault();
+        actions.setContextPanel("info", true);
       }
     }
 
@@ -141,18 +173,61 @@ function DesktopShell() {
     }
   }
 
+  const activeTrack = state.snapshot.currentTrack;
+  const ambientBackdropStyle = buildAmbientBackdropStyle(
+    activeTrack?.dominantColorHex,
+    activeTrack?.secondaryColorHex,
+    0.16,
+  );
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100 select-none">
+    <div
+      style={ambientBackdropStyle}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-[#09090b] text-zinc-100 select-none"
+    >
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Sidebar />
+        {!state.compactMode && <Sidebar />}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <SearchHeader />
+          {!state.compactMode && <SearchHeader />}
           <div className="relative flex min-h-0 flex-1 overflow-hidden">
-            <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-              {renderMainView()}
-            </main>
-            <QueueDrawer />
-            <LyricsDrawer />
+            {state.compactMode ? (
+              <main className="flex min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto p-6">
+                <div className="flex w-full max-w-md flex-col items-center rounded-2xl border border-white/[0.08] bg-[#111115]/90 p-6 text-center shadow-2xl backdrop-blur-md">
+                  <div className="mb-3 flex w-full items-center justify-between text-xs text-zinc-400">
+                    <span>Compact Mini-Player</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        actions.toggleCompactMode(false);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] px-2 py-1 text-zinc-200 hover:bg-white/[0.06]"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      Full Window
+                    </button>
+                  </div>
+                  <ArtworkCover
+                    artworkHash={activeTrack?.artworkHash}
+                    alt={activeTrack?.album ?? "Compact Player"}
+                    sizeClass="h-44 w-44"
+                    roundedClass="rounded-2xl"
+                    variant="album"
+                    iconClassName="h-12 w-12"
+                  />
+                  <h2 className="mt-4 max-w-full truncate text-lg font-semibold text-white">
+                    {activeTrack?.title ?? "Nothing playing"}
+                  </h2>
+                  <p className="mt-0.5 max-w-full truncate text-xs text-zinc-400">
+                    {activeTrack?.artist ?? "Open Full Window to browse your library"}
+                  </p>
+                </div>
+              </main>
+            ) : (
+              <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                {renderMainView()}
+              </main>
+            )}
+            <RightContextPanel />
 
             {state.toasts.length > 0 && (
               <div
@@ -196,6 +271,9 @@ function DesktopShell() {
       </div>
 
       <NowPlayingBar />
+      <SignalPathPopover />
+      <TrackInspectorModal />
+      <TheatreModeView />
       <EqModal />
       <SmartPlaylistBuilderModal />
     </div>

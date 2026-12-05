@@ -22,13 +22,14 @@ pub use id::{AlbumId, ArtistId, PlaylistId, ProviderId, TrackId};
 pub use logging::init_tracing;
 pub use lyrics::{LyricLine, TrackLyrics};
 pub use model::{
-    AlbumSummary, ArtistSummary, AudioFormat, CanonicalTrack, HealthStatus, PlaybackSnapshot,
-    PlaybackState, Playlist, QueueItem, RepeatMode,
+    AlbumSummary, ArtistSummary, AudioFormat, AudioSignalPath, CanonicalTrack, HealthStatus,
+    PlaybackSnapshot, PlaybackState, Playlist, QueueItem, RepeatMode,
 };
 pub use paths::AppPaths;
 pub use provider::{
-    AudiusConfig, LocalFileStreamResolver, MusicProvider, ProviderCapabilities, ProviderKind,
-    ProviderStatus, StreamResolver, StreamSource, SubsonicConfigInput,
+    AudiusConfig, AutoplayRadioProvider, LocalFileStreamResolver, MusicProvider,
+    ProviderCapabilities, ProviderKind, ProviderStatus, StreamResolver, StreamSource,
+    SubsonicConfigInput,
 };
 pub use smart_playlist::{SmartPlaylist, SmartPlaylistRule, SmartPlaylistSort, SmartPlaylistSpec};
 pub use stats::{AlbumPlayStat, ArtistPlayStat, ListeningStats, TrackPlayStat};
@@ -58,6 +59,8 @@ mod tests {
             sample_rate_hz: Some(44_100),
             format: AudioFormat::Flac,
             artwork_hash: None,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 1_700_000_000,
             updated_at_unix: 1_700_000_000,

@@ -35,6 +35,8 @@ pub struct OutputSpec {
 pub trait AudioOutput: Send {
     /// Returns the active output sample rate and channel configuration.
     fn spec(&self) -> OutputSpec;
+    /// Identifies the underlying output driver backend (`"cpal"` or `"null"`).
+    fn backend_name(&self) -> &'static str;
     /// Starts or resumes hardware/sink audio consumption.
     fn start(&mut self) -> Result<(), AudioError>;
     /// Pauses hardware/sink audio consumption.
@@ -172,6 +174,10 @@ impl CpalOutput {
 impl AudioOutput for CpalOutput {
     fn spec(&self) -> OutputSpec {
         self.spec
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "cpal"
     }
 
     fn start(&mut self) -> Result<(), AudioError> {
@@ -336,6 +342,10 @@ impl NullOutput {
 impl AudioOutput for NullOutput {
     fn spec(&self) -> OutputSpec {
         self.spec
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "null"
     }
 
     fn start(&mut self) -> Result<(), AudioError> {

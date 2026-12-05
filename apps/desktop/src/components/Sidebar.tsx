@@ -2,10 +2,10 @@ import { useState, type SyntheticEvent } from "react";
 import {
   BarChart3,
   Disc3,
+  Download,
   FolderOpen,
   Globe,
   Heart,
-  ListMusic,
   Loader2,
   Mic2,
   Music,
@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useTwilitStore } from "../state/context";
 import type { NavView } from "../state/reducer";
+import { PlaylistCover } from "./PlaylistCover";
 
 function basename(path: string): string {
   const parts = path.split(/[/\\]/);
@@ -320,18 +321,31 @@ export function Sidebar() {
               <p className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
                 Playlists
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setCreatingPlaylist((prev) => !prev);
-                  setPlaylistDraft("");
-                }}
-                title="New Playlist"
-                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                New
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void actions.importPlaylistM3u8();
+                  }}
+                  title="Import M3U / M3U8 Playlist"
+                  aria-label="Import M3U8 playlist"
+                  className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingPlaylist((prev) => !prev);
+                    setPlaylistDraft("");
+                  }}
+                  title="New Playlist"
+                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-zinc-400 transition-colors hover:bg-white/[0.06] hover:text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  New
+                </button>
+              </div>
             </div>
 
             {creatingPlaylist && (
@@ -386,10 +400,12 @@ export function Sidebar() {
                       }`}
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        <ListMusic
-                          className={`h-3.5 w-3.5 shrink-0 ${
-                            active ? "text-violet-400" : "text-zinc-500"
-                          }`}
+                        <PlaylistCover
+                          hashes={state.playlistCovers[pl.id] ?? []}
+                          alt={pl.name}
+                          sizeClass="h-5 w-5"
+                          roundedClass="rounded"
+                          iconClassName="h-3 w-3"
                         />
                         <span className="truncate">{pl.name}</span>
                       </span>
@@ -447,7 +463,13 @@ export function Sidebar() {
                       : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
                   }`}
                 >
-                  <ListMusic className="h-4 w-4" />
+                  <PlaylistCover
+                    hashes={state.playlistCovers[pl.id] ?? []}
+                    alt={pl.name}
+                    sizeClass="h-5 w-5"
+                    roundedClass="rounded"
+                    iconClassName="h-3.5 w-3.5"
+                  />
                 </button>
               );
             })}

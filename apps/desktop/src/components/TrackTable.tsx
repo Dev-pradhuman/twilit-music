@@ -11,15 +11,19 @@ import {
   ArrowDown,
   ArrowUp,
   Heart,
+  Info,
   ListEnd,
   ListPlus,
   MoreHorizontal,
   Play,
   Plus,
+  Radio,
   Trash2,
+  X,
 } from "lucide-react";
 import type { CanonicalTrack } from "../bindings";
 import { formatDurationMs } from "../lib/format";
+import { computeTrackMultiSelection } from "../lib/ux";
 import { useTwilitStore } from "../state/context";
 import { ArtworkCover } from "./ArtworkCover";
 
@@ -82,8 +86,27 @@ export function TrackTable({
   const { state, actions } = useTwilitStore();
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const [menu, setMenu] = useState<ActiveMenuState | null>(null);
+  const [selectionState, setSelectionState] = useState<{
+    ids: string[];
+    anchor: number | null;
+    sourceTracks: readonly CanonicalTrack[];
+  }>({ ids: [], anchor: null, sourceTracks: tracks });
+  const [batchPlaylistId, setBatchPlaylistId] = useState("");
+  const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
 
   const trackIds = useMemo(() => tracks.map((t) => t.id), [tracks]);
+  const validTrackIdSet = useMemo(() => new Set(trackIds), [trackIds]);
+  const selectedIds = useMemo(() => {
+    if (selectionState.sourceTracks !== tracks) {
+      return [];
+    }
+    return selectionState.ids.filter((id) => validTrackIdSet.has(id));
+  }, [selectionState, tracks, validTrackIdSet]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedAnchor =
+    selectionState.sourceTracks === tracks ? selectionState.anchor : null;
+
   const hasRemoteTracks = useMemo(
     () => tracks.some((t) => t.providerId !== "local"),
     [tracks],
@@ -91,6 +114,30 @@ export function TrackTable({
   const activeTrackId = state.snapshot.currentTrack?.id ?? null;
   const isActivelyPlaying =
     state.snapshot.state === "playing" || state.snapshot.state === "buffering";
+
+  function handleRowClick(e: MouseEvent<HTMLDivElement>, index: number) {
+    if ((e.target as HTMLElement).closest("button")) {
+      return;
+    }
+    const ctrlOrMeta = e.ctrlKey || e.metaKey;
+    const shift = e.shiftKey;
+    if (!ctrlOrMeta && !shift && selectedIds.length === 0) {
+      setSelectionState({ ids: [], anchor: index, sourceTracks: tracks });
+      return;
+    }
+    const next = computeTrackMultiSelection(
+      selectedIds,
+      selectedAnchor,
+      tracks,
+      index,
+      { ctrlOrMeta, shift },
+    );
+    setSelectionState({
+      ids: next.selectedIds,
+      anchor: next.anchorIndex,
+      sourceTracks: tracks,
+    });
+  }
 
   function handlePlayAt(index: number) {
     if (hasRemoteTracks) {
@@ -215,6 +262,12 @@ export function TrackTable({
               return null;
             }
             const isPlayingTrack = activeTrackId === track.id;
+            const isSelected = selectedSet.has(track.id);
+            const isDropTarget =
+              playlistContext !== undefined &&
+              dragFromIdx !== null &&
+              dragOverIdx === vRow.index &&
+              dragFromIdx !== vRow.index;
             const displayIndex =
               showTrackNumbers && track.trackNumber !== null
                 ? track.trackNumber
@@ -223,17 +276,57 @@ export function TrackTable({
             return (
               <div
                 key={`${track.id}:${String(vRow.index)}`}
+                draggable={playlistContext !== undefined}
+                onDragStart={() => {
+                  if (playlistContext !== undefined) {
+                    setDragFromIdx(vRow.index);
+                    setDragOverIdx(vRow.index);
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (playlistContext !== undefined && dragFromIdx !== null) {
+                    e.preventDefault();
+                    if (dragOverIdx !== vRow.index) {
+                      setDragOverIdx(vRow.index);
+                    }
+                  }
+                }}
+                onDrop={(e) => {
+                  if (playlistContext !== undefined && dragFromIdx !== null) {
+                    e.preventDefault();
+                    if (dragFromIdx !== vRow.index) {
+                      void actions.reorderPlaylistTrack(
+                        playlistContext.playlistId,
+                        dragFromIdx,
+                        vRow.index,
+                      );
+                    }
+                    setDragFromIdx(null);
+                    setDragOverIdx(null);
+                  }
+                }}
+                onDragEnd={() => {
+                  setDragFromIdx(null);
+                  setDragOverIdx(null);
+                }}
                 style={{
                   height: `${String(ROW_HEIGHT_PX)}px`,
                   transform: `translateY(${String(vRow.start)}px)`,
+                }}
+                onClick={(e) => {
+                  handleRowClick(e, vRow.index);
                 }}
                 onDoubleClick={() => {
                   handlePlayAt(vRow.index);
                 }}
                 className={`group absolute top-0 left-0 grid w-full items-center gap-2.5 rounded-lg px-2 transition-colors sm:gap-3 sm:px-3 ${gridTemplate} ${
-                  isPlayingTrack
-                    ? "bg-violet-500/12 text-white"
-                    : "hover:bg-white/[0.05]"
+                  isDropTarget
+                    ? "border-t-2 border-violet-400 bg-white/[0.08]"
+                    : isSelected
+                      ? "bg-violet-500/20 text-white ring-1 ring-violet-400/35"
+                      : isPlayingTrack
+                        ? "bg-violet-500/12 text-white"
+                        : "hover:bg-white/[0.05]"
                 }`}
               >
                 <div className="flex items-center justify-center">
@@ -413,6 +506,30 @@ export function TrackTable({
             <ListEnd className="h-3.5 w-3.5 text-zinc-400" />
             Add to Queue
           </button>
+          {menu.track.providerId === "local" && (
+            <button
+              type="button"
+              onClick={() => {
+                void actions.startTrackRadio(menu.track.id);
+                setMenu(null);
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/[0.08]"
+            >
+              <Radio className="h-3.5 w-3.5 text-violet-400" />
+              Start Local Radio
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              actions.openTrackInspector(menu.track);
+              setMenu(null);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-zinc-200 hover:bg-white/[0.08]"
+          >
+            <Info className="h-3.5 w-3.5 text-zinc-400" />
+            Track Info / Inspector
+          </button>
 
           {playlistContext !== undefined && (
             <div className="my-1 border-t border-white/[0.07] pt-1">
@@ -492,6 +609,91 @@ export function TrackTable({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (
+        <div className="pointer-events-auto absolute bottom-3 left-1/2 z-40 flex max-w-[95%] -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-violet-400/35 bg-[#15151b]/95 px-3.5 py-2 text-xs shadow-2xl backdrop-blur-xl">
+          <span className="font-semibold text-violet-300 tabular-nums">
+            {selectedIds.length} selected
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const selectedTracks = tracks.filter((t) =>
+                selectedSet.has(t.id),
+              );
+              if (hasRemoteTracks) {
+                void actions.playOnlineTracks(selectedTracks, 0);
+              } else {
+                void actions.playTracks(selectedIds, 0);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-violet-500 px-2.5 py-1 font-semibold text-white hover:bg-violet-400"
+          >
+            <Play className="h-3 w-3 fill-current" />
+            Play
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const selectedTracks = tracks.filter((t) =>
+                selectedSet.has(t.id),
+              );
+              if (hasRemoteTracks) {
+                void actions.enqueueOnlineTracks(selectedTracks, false);
+              } else {
+                void actions.enqueueTracks(selectedIds, false);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#1e1e26] px-2.5 py-1 text-zinc-200 hover:bg-white/[0.1]"
+          >
+            <ListEnd className="h-3 w-3" />
+            Queue
+          </button>
+          {!hasRemoteTracks && (
+            <button
+              type="button"
+              onClick={() => {
+                void actions.setTracksLiked(selectedIds, true);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/[0.1] bg-[#1e1e26] px-2.5 py-1 text-zinc-200 hover:bg-white/[0.1]"
+            >
+              <Heart className="h-3 w-3 text-violet-400" />
+              Like
+            </button>
+          )}
+          {!hasRemoteTracks && state.playlists.length > 0 && (
+            <select
+              aria-label="Add selected tracks to playlist"
+              value={batchPlaylistId}
+              onChange={(e) => {
+                const pid = e.target.value;
+                setBatchPlaylistId("");
+                if (pid.length > 0) {
+                  void actions.addTracksToPlaylist(pid, selectedIds);
+                }
+              }}
+              className="h-7 rounded-lg border border-white/[0.1] bg-[#1e1e26] px-2 text-xs text-zinc-200 outline-none"
+            >
+              <option value="">+ Playlist...</option>
+              {state.playlists.map((pl) => (
+                <option key={pl.id} value={pl.id}>
+                  {pl.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            aria-label="Clear selection"
+            onClick={() => {
+              setSelectionState({ ids: [], anchor: null, sourceTracks: tracks });
+            }}
+            className="rounded-lg p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
     </div>

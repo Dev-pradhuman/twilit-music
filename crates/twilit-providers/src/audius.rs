@@ -204,6 +204,8 @@ impl AudiusProvider {
             sample_rate_hz: Some(44_100),
             format: AudioFormat::Mp3,
             artwork_hash,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 0,
             updated_at_unix: 0,

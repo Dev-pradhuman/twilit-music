@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/Dev-pradhuman/twilit-music"
@@ -22,10 +22,10 @@ panic = "deny"
 todo = "deny"
 
 [workspace.dependencies]
-twilit-core = { path = "crates/twilit-core", version = "0.1.0" }
-twilit-audio = { path = "crates/twilit-audio", version = "0.1.0" }
-twilit-library = { path = "crates/twilit-library", version = "0.1.0" }
-twilit-providers = { path = "crates/twilit-providers", version = "0.1.0" }
+twilit-core = { path = "crates/twilit-core", version = "0.2.0" }
+twilit-audio = { path = "crates/twilit-audio", version = "0.2.0" }
+twilit-library = { path = "crates/twilit-library", version = "0.2.0" }
+twilit-providers = { path = "crates/twilit-providers", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -61,7 +61,7 @@ tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking", "json", "query"] }
 keyring = "4"
 md-5 = "0.11"
-tauri = { version = "2", features = ["protocol-asset"] }
+tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 souvlaki = "0.9"

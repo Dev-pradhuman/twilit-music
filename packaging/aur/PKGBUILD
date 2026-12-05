@@ -1,6 +1,6 @@
 # Maintainer: Pradhuman <https://github.com/Dev-pradhuman>
 pkgname=twilit-music
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Free, ad-free, offline-first local desktop music player built in Rust and Tauri"
 arch=('x86_64' 'aarch64')

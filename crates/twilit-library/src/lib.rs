@@ -5,6 +5,7 @@ pub mod cache;
 pub mod db;
 pub mod error;
 pub mod lyrics;
+pub mod m3u;
 pub mod metadata;
 pub mod migrations;
 pub mod scanner;
@@ -12,13 +13,17 @@ pub mod smart_playlists;
 pub mod stats;
 pub mod watcher;
 
-pub use artwork::{cache_artwork_thumbnail, resolve_artwork_path};
+pub use artwork::{
+    cache_artwork_thumbnail, cache_artwork_thumbnail_with_colors, extract_cover_palette,
+    extract_cover_palette_from_file, resolve_artwork_path,
+};
 pub use cache::{artwork_cache_path, blake3_hex};
 pub use db::{DbHealth, LibraryDb, LibraryRoot, PlayHistoryEntry, ProviderConfigRecord, TrackSort};
 pub use error::LibraryError;
 pub use lyrics::{
     DEFAULT_LRCLIB_API_URL, parse_lrc, resolve_track_lyrics, resolve_track_lyrics_with_url,
 };
+pub use m3u::{M3uImportResult, export_playlist_m3u8, import_playlist_m3u8};
 pub use metadata::{
     ExtractedMetadata, audio_format_from_path, extract_embedded_lyrics, extract_metadata,
     is_supported_audio_extension,
@@ -66,6 +71,8 @@ mod tests {
             sample_rate_hz: Some(48_000),
             format: AudioFormat::Flac,
             artwork_hash: None,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 1_700_000_000,
             updated_at_unix: 1_700_000_000,
@@ -141,9 +148,9 @@ mod tests {
 
         let mut db = LibraryDb::open(&db_file).expect("re-open v1 db");
         assert_eq!(db.schema_version().expect("pre-upgrade version"), 1);
-        let upgraded_version = db.migrate().expect("upgrade v1 -> v4");
-        assert_eq!(upgraded_version, 4);
-        assert_eq!(db.migrate().expect("idempotent v4"), 4);
+        let upgraded_version = db.migrate().expect("upgrade v1 -> v5");
+        assert_eq!(upgraded_version, 5);
+        assert_eq!(db.migrate().expect("idempotent v5"), 5);
 
         let legacy = db
             .get_track(&TrackId("legacy-1".to_owned()))
@@ -176,7 +183,7 @@ mod tests {
         }
         let mut db2 = LibraryDb::open(&v2_file).expect("re-open v2 db");
         assert_eq!(db2.schema_version().expect("pre-upgrade v2"), 2);
-        assert_eq!(db2.migrate().expect("upgrade v2 -> v4"), 4);
+        assert_eq!(db2.migrate().expect("upgrade v2 -> v5"), 5);
 
         let saved = db2
             .upsert_provider_config(&ProviderConfigRecord {
@@ -227,7 +234,7 @@ mod tests {
         }
         let mut db3 = LibraryDb::open(&v3_file).expect("re-open v3 db");
         assert_eq!(db3.schema_version().expect("pre-upgrade v3"), 3);
-        assert_eq!(db3.migrate().expect("upgrade v3 -> v4"), 4);
+        assert_eq!(db3.migrate().expect("upgrade v3 -> v5"), 5);
         assert_eq!(
             db3.get_track(&TrackId("v3-track".to_owned()))
                 .expect("v3 track")
@@ -252,12 +259,12 @@ mod tests {
         assert_eq!(db.schema_version().expect("initial version"), 0);
 
         let v = db.migrate().expect("first migrate");
-        assert_eq!(v, 4);
-        assert_eq!(db.migrate().expect("idempotent second migrate"), 4);
+        assert_eq!(v, 5);
+        assert_eq!(db.migrate().expect("idempotent second migrate"), 5);
 
         let health = db.db_health().expect("query db health");
         assert!(health.ok);
-        assert_eq!(health.schema_version, 4);
+        assert_eq!(health.schema_version, 5);
         assert_eq!(health.journal_mode.to_lowercase(), "wal");
         assert!(health.foreign_keys_enabled);
     }
@@ -909,7 +916,7 @@ mod tests {
             .expect("setting");
             drop(conn);
 
-            assert_eq!(db.migrate().expect("upgrade v1 -> v4"), 4);
+            assert_eq!(db.migrate().expect("upgrade v1 -> v5"), 5);
             assert_eq!(db.list_playlists().expect("playlists").len(), 1);
             assert_eq!(
                 db.get_track(&TrackId("seq-1".to_owned()))
@@ -1108,5 +1115,251 @@ mod tests {
             .expect("remaining");
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].file_path.contains("root_b"));
+    }
+
+    fn parse_hex_lightness(hex: &str) -> f32 {
+        assert_eq!(hex.len(), 7);
+        assert!(hex.starts_with('#'));
+        let r = u8::from_str_radix(&hex[1..3], 16).expect("r hex") as f32 / 255.0;
+        let g = u8::from_str_radix(&hex[3..5], 16).expect("g hex") as f32 / 255.0;
+        let b = u8::from_str_radix(&hex[5..7], 16).expect("b hex") as f32 / 255.0;
+        (r.max(g).max(b) + r.min(g).min(b)) * 0.5
+    }
+
+    #[test]
+    fn migration_v4_to_v5_preserves_tracks_and_backfills_radio_setting() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_file = temp.path().join("upgrade_v4_to_v5.db");
+        {
+            let conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .expect("schema table");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("v1");
+            conn.execute_batch(include_str!(
+                "../migrations/0002_library_scanner_and_likes.sql"
+            ))
+            .expect("v2");
+            conn.execute_batch(include_str!("../migrations/0003_provider_configs.sql"))
+                .expect("v3");
+            conn.execute_batch(include_str!("../migrations/0004_advanced_features.sql"))
+                .expect("v4");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, '0004_advanced_features', 400)",
+                [],
+            )
+            .expect("record v4");
+            conn.execute(
+                "INSERT INTO tracks (id, provider_id, external_id, title, artist, album, duration_ms, file_path, file_size, format, added_at_unix, updated_at_unix)
+                 VALUES ('v4-trk', 'local', '/v4.flac', 'V4 Song', 'V4 Artist', 'V4 Album', 180000, '/v4.flac', 2048, 'flac', 400, 400)",
+                [],
+            )
+            .expect("insert v4 track");
+        }
+
+        let mut db = LibraryDb::open(&db_file).expect("open upgraded db");
+        assert_eq!(db.schema_version().expect("v4 before migrate"), 4);
+        assert_eq!(db.migrate().expect("upgrade v4 -> v5"), 5);
+        assert!(
+            !db.is_autoplay_radio_enabled()
+                .expect("default autoplay radio off")
+        );
+
+        db.set_autoplay_radio_enabled(true)
+            .expect("enable autoplay radio");
+        assert!(db.is_autoplay_radio_enabled().expect("persisted on"));
+
+        let track = db
+            .get_track(&TrackId("v4-trk".to_owned()))
+            .expect("query track")
+            .expect("v4 track survived");
+        assert_eq!(track.title, "V4 Song");
+        assert!(track.dominant_color_hex.is_none());
+        assert!(track.secondary_color_hex.is_none());
+    }
+
+    #[test]
+    fn extract_cover_palette_clamps_extreme_brightness_and_backfills_colors() {
+        let white_img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([255, 255, 255, 255])));
+        let (white_dom, white_sec) = extract_cover_palette(&white_img);
+        let white_l = parse_hex_lightness(&white_dom);
+        assert!(
+            (0.24..=0.58).contains(&white_l),
+            "white image lightness should clamp cleanly, got {white_dom} (L={white_l})"
+        );
+        assert_eq!(white_sec.len(), 7);
+
+        let black_img =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 255])));
+        let (black_dom, _) = extract_cover_palette(&black_img);
+        let black_l = parse_hex_lightness(&black_dom);
+        assert!(
+            (0.24..=0.58).contains(&black_l),
+            "black image lightness should clamp cleanly, got {black_dom} (L={black_l})"
+        );
+
+        let cyan_img = DynamicImage::ImageRgba8(RgbaImage::from_fn(64, 64, |x, _| {
+            if x < 48 {
+                Rgba([20, 184, 166, 255])
+            } else {
+                Rgba([244, 63, 94, 255])
+            }
+        }));
+        let (dom, sec) = extract_cover_palette(&cyan_img);
+        assert_ne!(dom, sec);
+        assert!((0.28..=0.58).contains(&parse_hex_lightness(&dom)));
+
+        let mut raw_png = Vec::new();
+        cyan_img
+            .write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+            .expect("png");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let wav_path = temp.path().join("colorful.wav");
+        write_synthetic_wav(&wav_path, 44_100, 100);
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Chromatic Pulse".to_owned());
+        tag.set_artist("Colorist".to_owned());
+        tag.set_album("Prism".to_owned());
+        tag.push_picture(
+            Picture::unchecked(raw_png)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Png)
+                .build(),
+        );
+        tag.save_to_path(&wav_path, WriteOptions::default())
+            .expect("save art tag");
+
+        let mut db = LibraryDb::open_in_memory().expect("open");
+        db.migrate().expect("migrate");
+        db.add_library_root(temp.path()).expect("add root");
+        let summary = scan_library(&mut db, &temp.path().join("cache"), None).expect("scan");
+        assert_eq!(summary.added, 1);
+
+        let scanned = db
+            .list_tracks(10, 0, TrackSort::TitleAsc)
+            .expect("tracks")
+            .pop()
+            .expect("one track");
+        assert!(scanned.dominant_color_hex.is_some());
+        assert!(scanned.secondary_color_hex.is_some());
+        let album = db
+            .get_track_album(&scanned.id)
+            .expect("album")
+            .expect("exists");
+        assert_eq!(album.dominant_color_hex, scanned.dominant_color_hex);
+    }
+
+    #[test]
+    fn generate_track_radio_ranks_similarity_and_respects_exclusions() {
+        let mut db = LibraryDb::open_in_memory().expect("open");
+        db.migrate().expect("migrate");
+
+        let mut seed = sample_track("seed", "Midnight Run", "Synth Band", "/music/seed.flac");
+        seed.genre = Some("Synthwave".to_owned());
+        seed.year = Some(2022);
+        seed.album = "Neon Dreams".to_owned();
+
+        let mut best_match = sample_track("t-best", "Cyber Dawn", "Other Neon", "/music/best.flac");
+        best_match.genre = Some("Synthwave".to_owned());
+        best_match.year = Some(2023);
+        best_match.album = "Horizon".to_owned();
+        best_match.is_liked = true;
+
+        let mut same_artist =
+            sample_track("t-artist", "Night Echo", "Synth Band", "/music/art.flac");
+        same_artist.genre = Some("Synthwave".to_owned());
+        same_artist.year = Some(2021);
+        same_artist.album = "Earlier".to_owned();
+
+        let mut excluded_match =
+            sample_track("t-excl", "Skip Me", "Synth Band", "/music/excl.flac");
+        excluded_match.genre = Some("Synthwave".to_owned());
+
+        let mut unrelated =
+            sample_track("t-far", "Baroque Fugue", "Chamber", "/music/baroque.flac");
+        unrelated.genre = Some("Classical".to_owned());
+        unrelated.year = Some(1975);
+        unrelated.duration_ms = 620_000;
+        unrelated.album = "Cathedral".to_owned();
+
+        for track in [
+            &seed,
+            &best_match,
+            &same_artist,
+            &excluded_match,
+            &unrelated,
+        ] {
+            db.upsert_track(track).expect("upsert");
+        }
+
+        let radio = db
+            .generate_track_radio(&seed, &[TrackId("t-excl".to_owned())], 5)
+            .expect("generate radio");
+        let ids: Vec<&str> = radio.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains(&"seed"));
+        assert!(!ids.contains(&"t-excl"));
+        assert_eq!(ids.len(), 3);
+        // Unrelated classical track should rank last compared to matching Synthwave tracks.
+        assert_eq!(ids.last().copied(), Some("t-far"));
+    }
+
+    #[test]
+    fn m3u8_export_and_import_round_trip_preserves_order_and_skips_missing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let music_dir = temp.path().join("music");
+        fs::create_dir_all(&music_dir).expect("mkdir");
+        let wav_a = music_dir.join("01 First.wav");
+        let wav_b = music_dir.join("02 Second Space.wav");
+        write_synthetic_wav(&wav_a, 44_100, 120);
+        write_synthetic_wav(&wav_b, 44_100, 150);
+
+        let mut db = LibraryDb::open_in_memory().expect("open");
+        db.migrate().expect("migrate");
+        db.add_library_root(&music_dir).expect("add root");
+        scan_library(&mut db, &temp.path().join("cache"), None).expect("scan");
+        let indexed = db
+            .list_tracks(10, 0, TrackSort::TitleAsc)
+            .expect("list tracks");
+        assert_eq!(indexed.len(), 2);
+
+        let pl = db
+            .create_playlist("Roadtrip Mix", Some("Favorite drives"))
+            .expect("create playlist");
+        db.add_track_to_playlist(&pl.id, &indexed[1].id)
+            .expect("add b first");
+        db.add_track_to_playlist(&pl.id, &indexed[0].id)
+            .expect("add a second");
+
+        let m3u_path = temp.path().join("roadtrip.m3u8");
+        let exported = export_playlist_m3u8(&db, &pl.id, &m3u_path).expect("export m3u8");
+        assert_eq!(exported, 2);
+        let raw_m3u = fs::read_to_string(&m3u_path).expect("read exported m3u8");
+        assert!(raw_m3u.starts_with("#EXTM3U"));
+        assert!(raw_m3u.contains("#PLAYLIST:Roadtrip Mix"));
+
+        // Append a missing track line and test relative + file URI resolution on import.
+        let encoded_uri = indexed[0].file_path.replace(' ', "%20");
+        let augmented = format!(
+            "#EXTM3U\n#PLAYLIST:Imported Roadtrip\n{}\nfile://{encoded_uri}\n/nonexistent/missing.flac\n",
+            indexed[1].file_path,
+        );
+        let import_path = temp.path().join("import_test.m3u8");
+        fs::write(&import_path, augmented).expect("write import m3u8");
+
+        let imported =
+            import_playlist_m3u8(&mut db, &import_path, None, None).expect("import m3u8");
+        assert_eq!(imported.playlist.name, "Imported Roadtrip");
+        assert_eq!(imported.matched_tracks, 2);
+        assert_eq!(imported.skipped_entries, 1);
+
+        let imported_tracks = db
+            .get_playlist_tracks(&imported.playlist.id)
+            .expect("playlist tracks");
+        assert_eq!(imported_tracks.len(), 2);
+        assert_eq!(imported_tracks[0].id, indexed[1].id);
+        assert_eq!(imported_tracks[1].id, indexed[0].id);
     }
 }

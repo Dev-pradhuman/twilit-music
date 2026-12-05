@@ -1,7 +1,7 @@
 //! Incremental parallel filesystem scanner (`walkdir` + `rayon`) for local audio libraries.
 
 use crate::LibraryError;
-use crate::artwork::cache_artwork_thumbnail;
+use crate::artwork::{cache_artwork_thumbnail_with_colors, resolve_artwork_path};
 use crate::cache::blake3_hex;
 use crate::db::{LibraryDb, ScannedTrackWrite, TrackFingerprint};
 use crate::metadata::{extract_metadata, is_supported_audio_extension};
@@ -260,7 +260,7 @@ fn is_fingerprint_unchanged(
         return false;
     }
     if let Some(hash) = fp.artwork_hash.as_deref()
-        && crate::artwork::resolve_artwork_path(artwork_cache_dir, hash).is_none()
+        && (resolve_artwork_path(artwork_cache_dir, hash).is_none() || !fp.has_colors)
     {
         return false;
     }
@@ -303,20 +303,21 @@ fn parse_discovered_file(
         }
     };
 
-    let artwork_hash = match meta.cover_art_bytes.as_deref() {
-        Some(bytes) => match cache_artwork_thumbnail(artwork_cache_dir, bytes) {
-            Ok(hash) => Some(hash),
-            Err(err) => {
-                tracing::debug!(
-                    path = %file.path.display(),
-                    error = %err,
-                    "skipping invalid embedded cover art"
-                );
-                None
-            }
-        },
-        None => None,
-    };
+    let (artwork_hash, dominant_color_hex, secondary_color_hex) =
+        match meta.cover_art_bytes.as_deref() {
+            Some(bytes) => match cache_artwork_thumbnail_with_colors(artwork_cache_dir, bytes) {
+                Ok((hash, dom, sec)) => (Some(hash), dom, sec),
+                Err(err) => {
+                    tracing::debug!(
+                        path = %file.path.display(),
+                        error = %err,
+                        "skipping invalid embedded cover art"
+                    );
+                    (None, None, None)
+                }
+            },
+            None => (None, None, None),
+        };
 
     let (track_id_str, is_update) = match prev {
         Some(existing_fp) => (existing_fp.id.clone(), true),
@@ -342,6 +343,8 @@ fn parse_discovered_file(
         sample_rate_hz: meta.sample_rate_hz,
         format: meta.format,
         artwork_hash,
+        dominant_color_hex,
+        secondary_color_hex,
         is_liked: false,
         added_at_unix: now_unix,
         updated_at_unix: now_unix,

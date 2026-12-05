@@ -7,9 +7,11 @@ import {
   Loader2,
   MicVocal,
   Power,
+  Radio,
   RefreshCw,
   Server,
   ShieldCheck,
+  Sliders,
 } from "lucide-react";
 import { useTwilitStore } from "../state/context";
 
@@ -377,6 +379,66 @@ export function SettingsView() {
               <Power className="h-3.5 w-3.5" />
               {state.lrclibEnabled ? "Disable LRCLIB" : "Enable LRCLIB"}
             </button>
+          </div>
+        </div>
+
+        {/* Desktop Behavior & Track Radio */}
+        <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5">
+          <div className="flex items-center gap-3 pb-4 border-b border-white/[0.06]">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#18181d] text-violet-400">
+              <Sliders className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Desktop &amp; Playback Behavior
+              </h2>
+              <p className="text-xs text-zinc-400">
+                System tray integration and automatic local queue continuation.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 space-y-3 text-xs">
+            <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5">
+              <div>
+                <p className="font-medium text-zinc-100">
+                  Minimize to System Tray on Close
+                </p>
+                <p className="text-zinc-400">
+                  Keep audio playing quietly in the tray when closing the window. Use Tray &rarr; Quit to exit.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={state.minimizeToTray}
+                onChange={(e) => {
+                  void actions.setMinimizeToTray(e.target.checked);
+                }}
+                className="h-4 w-4 accent-violet-500"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5">
+              <div className="flex items-start gap-2.5">
+                <Radio className="mt-0.5 h-4 w-4 shrink-0 text-violet-400" />
+                <div>
+                  <p className="font-medium text-zinc-100">
+                    Autoplay Local Track Radio
+                  </p>
+                  <p className="text-zinc-400">
+                    Automatically queue similar tracks from your local library when playback reaches the end of the queue.
+                  </p>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={state.autoplayRadio}
+                onChange={(e) => {
+                  void actions.setAutoplayRadio(e.target.checked);
+                }}
+                className="h-4 w-4 accent-violet-500"
+              />
+            </label>
           </div>
         </div>
       </div>

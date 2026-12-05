@@ -5,12 +5,14 @@ import type {
   AppPaths,
   ArtistSummary,
   AudioDspSettings,
+  AudioSignalPath,
   CanonicalTrack,
   DbHealth,
   DomainEvent,
   HealthStatus,
   LibraryRoot,
   ListeningStats,
+  M3uImportResult,
   PlaybackSnapshot,
   Playlist,
   ProviderStatus,
@@ -70,11 +72,17 @@ export const twilitIpc = {
   audioJumpTo(index: number): Promise<void> {
     return invokeVoid("audio_jump_to", { index });
   },
+  audioMoveQueueItem(fromIndex: number, toIndex: number): Promise<void> {
+    return invokeVoid("audio_move_queue_item", { fromIndex, toIndex });
+  },
   audioRemoveQueueItem(index: number): Promise<void> {
     return invokeVoid("audio_remove_queue_item", { index });
   },
   audioClearQueue(): Promise<void> {
     return invokeVoid("audio_clear_queue");
+  },
+  audioSignalPath(): Promise<AudioSignalPath> {
+    return invoke<AudioSignalPath>("audio_signal_path");
   },
   audioSetVolume(volume: number): Promise<void> {
     return invokeVoid("audio_set_volume", { volume });
@@ -202,6 +210,42 @@ export const twilitIpc = {
   },
   playlistDelete(playlistId: string): Promise<boolean> {
     return invoke<boolean>("playlist_delete", { playlistId });
+  },
+  playlistExportM3u8(playlistId: string, destPath: string): Promise<number> {
+    return invoke<number>("playlist_export_m3u8", { playlistId, destPath });
+  },
+  playlistImportM3u8(
+    srcPath: string,
+    nameOverride?: string,
+  ): Promise<M3uImportResult> {
+    return invoke<M3uImportResult>("playlist_import_m3u8", {
+      srcPath,
+      nameOverride: nameOverride ?? null,
+    });
+  },
+  libraryStartTrackRadio(
+    seedTrackId: string,
+    limit?: number,
+  ): Promise<CanonicalTrack[]> {
+    return invoke<CanonicalTrack[]>("library_start_track_radio", {
+      seedTrackId,
+      limit: limit ?? null,
+    });
+  },
+  libraryGetAutoplayRadio(): Promise<boolean> {
+    return invoke<boolean>("library_get_autoplay_radio");
+  },
+  librarySetAutoplayRadio(enabled: boolean): Promise<boolean> {
+    return invoke<boolean>("library_set_autoplay_radio", { enabled });
+  },
+  systemRevealInFileManager(path: string): Promise<void> {
+    return invokeVoid("system_reveal_in_file_manager", { path });
+  },
+  systemGetMinimizeToTray(): Promise<boolean> {
+    return invoke<boolean>("system_get_minimize_to_tray");
+  },
+  systemSetMinimizeToTray(enabled: boolean): Promise<boolean> {
+    return invoke<boolean>("system_set_minimize_to_tray", { enabled });
   },
   providersList(): Promise<ProviderStatus[]> {
     return invoke<ProviderStatus[]>("providers_list");

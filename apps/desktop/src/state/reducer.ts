@@ -2,6 +2,7 @@ import type {
   AlbumSummary,
   ArtistSummary,
   AudioDspSettings,
+  AudioSignalPath,
   CanonicalTrack,
   DbHealth,
   DomainEvent,
@@ -18,6 +19,10 @@ import type {
   TrackSort,
 } from "../bindings";
 import { formatIpcError } from "../lib/format";
+import {
+  resolveContextPanelTransition,
+  type ContextPanelTab,
+} from "../lib/ux";
 
 export type NavView =
   | { kind: "songs" }
@@ -80,8 +85,17 @@ export interface TwilitUiState {
   scanProgress: ScanProgressState;
   lastScanSummary: ScanSummary | null;
   searchResults: SearchResultsState;
+  contextPanel: ContextPanelTab;
   queueOpen: boolean;
   dspSettings: AudioDspSettings;
+  signalPath: AudioSignalPath | null;
+  signalPathOpen: boolean;
+  inspectorTrack: CanonicalTrack | null;
+  theatreOpen: boolean;
+  compactMode: boolean;
+  autoplayRadio: boolean;
+  minimizeToTray: boolean;
+  playlistCovers: Record<string, string[]>;
   dspModalOpen: boolean;
   lyricsOpen: boolean;
   lyricsTrackId: string | null;
@@ -168,8 +182,17 @@ export function createInitialUiState(): TwilitUiState {
       hasMoreTracks: false,
       searchLimit: 200,
     },
+    contextPanel: "closed",
     queueOpen: false,
     dspSettings: INITIAL_DSP_SETTINGS,
+    signalPath: null,
+    signalPathOpen: false,
+    inspectorTrack: null,
+    theatreOpen: false,
+    compactMode: false,
+    autoplayRadio: false,
+    minimizeToTray: true,
+    playlistCovers: {},
     dspModalOpen: false,
     lyricsOpen: false,
     lyricsTrackId: null,
@@ -239,6 +262,15 @@ export type UiAction =
   | { type: "toggleQueue"; open?: boolean }
   | { type: "toggleDspModal"; open?: boolean }
   | { type: "toggleLyrics"; open?: boolean }
+  | { type: "setContextPanel"; tab: ContextPanelTab; toggle?: boolean }
+  | { type: "setSignalPath"; signalPath: AudioSignalPath }
+  | { type: "toggleSignalPathPopover"; open?: boolean }
+  | { type: "openTrackInspector"; track: CanonicalTrack | null }
+  | { type: "toggleTheatre"; open?: boolean }
+  | { type: "toggleCompactMode"; compact?: boolean }
+  | { type: "setAutoplayRadio"; enabled: boolean }
+  | { type: "setMinimizeToTray"; enabled: boolean }
+  | { type: "setPlaylistCovers"; covers: Record<string, string[]> }
   | { type: "setDspSettings"; settings: AudioDspSettings }
   | { type: "setLrclibEnabled"; enabled: boolean }
   | { type: "setLyricsLoading"; trackId: string | null }
@@ -634,11 +666,19 @@ export function twilitUiReducer(
       };
     }
     case "toggleQueue": {
-      const nextOpen = action.open ?? !state.queueOpen;
+      const nextPanel: ContextPanelTab =
+        action.open === true
+          ? "queue"
+          : action.open === false
+            ? state.contextPanel === "queue"
+              ? "closed"
+              : state.contextPanel
+            : resolveContextPanelTransition(state.contextPanel, "queue");
       return {
         ...state,
-        queueOpen: nextOpen,
-        lyricsOpen: nextOpen ? false : state.lyricsOpen,
+        contextPanel: nextPanel,
+        queueOpen: nextPanel === "queue",
+        lyricsOpen: nextPanel === "lyrics",
       };
     }
     case "toggleDspModal":
@@ -647,13 +687,52 @@ export function twilitUiReducer(
         dspModalOpen: action.open ?? !state.dspModalOpen,
       };
     case "toggleLyrics": {
-      const nextOpen = action.open ?? !state.lyricsOpen;
+      const nextPanel: ContextPanelTab =
+        action.open === true
+          ? "lyrics"
+          : action.open === false
+            ? state.contextPanel === "lyrics"
+              ? "closed"
+              : state.contextPanel
+            : resolveContextPanelTransition(state.contextPanel, "lyrics");
       return {
         ...state,
-        lyricsOpen: nextOpen,
-        queueOpen: nextOpen ? false : state.queueOpen,
+        contextPanel: nextPanel,
+        queueOpen: nextPanel === "queue",
+        lyricsOpen: nextPanel === "lyrics",
       };
     }
+    case "setContextPanel": {
+      const nextPanel: ContextPanelTab =
+        action.toggle && action.tab !== "closed"
+          ? resolveContextPanelTransition(state.contextPanel, action.tab)
+          : action.tab;
+      return {
+        ...state,
+        contextPanel: nextPanel,
+        queueOpen: nextPanel === "queue",
+        lyricsOpen: nextPanel === "lyrics",
+      };
+    }
+    case "setSignalPath":
+      return { ...state, signalPath: action.signalPath };
+    case "toggleSignalPathPopover":
+      return {
+        ...state,
+        signalPathOpen: action.open ?? !state.signalPathOpen,
+      };
+    case "openTrackInspector":
+      return { ...state, inspectorTrack: action.track };
+    case "toggleTheatre":
+      return { ...state, theatreOpen: action.open ?? !state.theatreOpen };
+    case "toggleCompactMode":
+      return { ...state, compactMode: action.compact ?? !state.compactMode };
+    case "setAutoplayRadio":
+      return { ...state, autoplayRadio: action.enabled };
+    case "setMinimizeToTray":
+      return { ...state, minimizeToTray: action.enabled };
+    case "setPlaylistCovers":
+      return { ...state, playlistCovers: action.covers };
     case "setDspSettings":
       return { ...state, dspSettings: action.settings };
     case "setLrclibEnabled":

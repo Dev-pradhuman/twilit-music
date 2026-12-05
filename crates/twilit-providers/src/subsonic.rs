@@ -396,6 +396,8 @@ impl SubsonicProvider {
             sample_rate_hz: None,
             format,
             artwork_hash,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 0,
             updated_at_unix: 0,

@@ -23,6 +23,8 @@ pub struct DecodedStreamInfo {
     pub sample_rate_hz: u32,
     /// Source channel count.
     pub channels: u16,
+    /// Source bits per sample when advertised by container/codec.
+    pub bit_depth: Option<u16>,
     /// Total duration in milliseconds (`0` if container does not advertise length).
     pub duration_ms: u64,
     /// Total playable frames if known by the container.
@@ -134,6 +136,11 @@ impl SymphoniaDecoder {
         let channels = u16::try_from(channels_usize).map_err(|_| {
             AudioError::Decode(format!("unsupported channel count: {channels_usize}"))
         })?;
+        let bit_depth = audio_params
+            .bits_per_sample
+            .or(audio_params.bits_per_coded_sample)
+            .and_then(|bits| u16::try_from(bits).ok())
+            .filter(|&bits| bits > 0);
 
         let duration_ms = compute_duration_ms(track, sample_rate_hz);
         let total_frames = track.num_frames;
@@ -150,6 +157,7 @@ impl SymphoniaDecoder {
             info: DecodedStreamInfo {
                 sample_rate_hz,
                 channels,
+                bit_depth,
                 duration_ms,
                 total_frames,
             },

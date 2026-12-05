@@ -209,6 +209,8 @@ mod tests {
             sample_rate_hz: Some(44_100),
             format: AudioFormat::Wav,
             artwork_hash: None,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: false,
             added_at_unix: 10,
             updated_at_unix: 10,

@@ -14,13 +14,15 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use twilit_core::{
-    AppError, AudioDspSettings, AudioFormat, CanonicalTrack, DomainEvent, LocalFileStreamResolver,
-    MAX_CROSSFADE_MS, PlaybackSnapshot, PlaybackState, ProviderId, QueueItem, RepeatMode,
-    StreamResolver, TrackId, redact_sensitive_url,
+    AppError, AudioDspSettings, AudioFormat, AudioSignalPath, AutoplayRadioProvider,
+    CanonicalTrack, DomainEvent, LocalFileStreamResolver, MAX_CROSSFADE_MS, PlaybackSnapshot,
+    PlaybackState, ProviderId, QueueItem, RepeatMode, ReplayGainMode, StreamResolver, TrackId,
+    redact_sensitive_url,
 };
 
 /// 131,072 tagged sample slots (~1 MB; ~1.36s at 48kHz stereo).
@@ -41,6 +43,10 @@ enum EngineCommand {
         play_next: bool,
     },
     JumpTo(usize),
+    MoveItem {
+        from_index: usize,
+        to_index: usize,
+    },
     RemoveAt(usize),
     ClearQueue,
     UpdateTrackLiked {
@@ -58,6 +64,7 @@ enum EngineCommand {
     SetMute(bool),
     SetRepeat(RepeatMode),
     SetShuffle(bool),
+    SetAutoplayRadio(bool),
     SetDspSettings(AudioDspSettings),
     Shutdown,
 }
@@ -65,6 +72,8 @@ enum EngineCommand {
 struct ActiveDecoder {
     queue_pos: usize,
     track: CanonicalTrack,
+    source_sample_rate_hz: u32,
+    source_bit_depth: Option<u16>,
     decoder: SymphoniaDecoder,
     resampler: AudioResampler,
     decoded_scratch: Vec<f32>,
@@ -79,6 +88,8 @@ struct ActiveDecoder {
 struct ActiveSpan {
     queue_pos: usize,
     track: CanonicalTrack,
+    source_sample_rate_hz: Option<u32>,
+    source_bit_depth: Option<u16>,
     start_frame: u64,
     end_frame: Option<u64>,
     seek_offset_ms: u64,
@@ -93,6 +104,8 @@ pub struct AudioEngine {
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
     queue_items: Arc<Mutex<Vec<QueueItem>>>,
     dsp_settings: Arc<Mutex<AudioDspSettings>>,
+    signal_path: Arc<Mutex<AudioSignalPath>>,
+    autoplay_radio: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -111,11 +124,29 @@ impl AudioEngine {
         resolver: Arc<dyn StreamResolver>,
         stream_cache_dir: PathBuf,
     ) -> Result<Self, AudioError> {
+        Self::with_hardware_and_radio(resolver, stream_cache_dir, None, false)
+    }
+
+    /// Initializes the hardware audio engine with a lazy `StreamResolver` and optional Track Radio provider.
+    pub fn with_hardware_and_radio(
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache_dir: PathBuf,
+        radio_provider: Option<Arc<dyn AutoplayRadioProvider>>,
+        autoplay_radio_enabled: bool,
+    ) -> Result<Self, AudioError> {
         let (producer, consumer) = rtrb::RingBuffer::new(RING_BUFFER_SAMPLES);
         let dsp = Arc::new(DspControl::new());
         let output = CpalOutput::open_default(consumer, Arc::clone(&dsp))?;
         let cache = StreamCache::new(stream_cache_dir, DEFAULT_MAX_STREAM_CACHE_BYTES);
-        Self::spawn(producer, Box::new(output), dsp, resolver, cache)
+        Self::spawn(
+            producer,
+            Box::new(output),
+            dsp,
+            resolver,
+            cache,
+            radio_provider,
+            autoplay_radio_enabled,
+        )
     }
 
     /// Initializes the audio engine backed by a deterministic headless `NullOutput` sink
@@ -139,11 +170,31 @@ impl AudioEngine {
         resolver: Arc<dyn StreamResolver>,
         stream_cache_dir: PathBuf,
     ) -> Result<(Self, NullAudioTap), AudioError> {
+        Self::with_null_and_radio(spec, mode, resolver, stream_cache_dir, None, false)
+    }
+
+    /// Initializes a deterministic `NullOutput` engine with a `StreamResolver` and optional Track Radio provider.
+    pub fn with_null_and_radio(
+        spec: OutputSpec,
+        mode: NullOutputMode,
+        resolver: Arc<dyn StreamResolver>,
+        stream_cache_dir: PathBuf,
+        radio_provider: Option<Arc<dyn AutoplayRadioProvider>>,
+        autoplay_radio_enabled: bool,
+    ) -> Result<(Self, NullAudioTap), AudioError> {
         let (producer, consumer) = rtrb::RingBuffer::new(RING_BUFFER_SAMPLES);
         let dsp = Arc::new(DspControl::new());
         let (output, tap) = NullOutput::open(spec, consumer, Arc::clone(&dsp), mode)?;
         let cache = StreamCache::new(stream_cache_dir, DEFAULT_MAX_STREAM_CACHE_BYTES);
-        let engine = Self::spawn(producer, Box::new(output), dsp, resolver, cache)?;
+        let engine = Self::spawn(
+            producer,
+            Box::new(output),
+            dsp,
+            resolver,
+            cache,
+            radio_provider,
+            autoplay_radio_enabled,
+        )?;
         Ok((engine, tap))
     }
 
@@ -153,6 +204,8 @@ impl AudioEngine {
         dsp: Arc<DspControl>,
         resolver: Arc<dyn StreamResolver>,
         stream_cache: StreamCache,
+        radio_provider: Option<Arc<dyn AutoplayRadioProvider>>,
+        autoplay_radio_enabled: bool,
     ) -> Result<Self, AudioError> {
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = crossbeam_channel::bounded(EVENT_CHANNEL_CAPACITY);
@@ -169,12 +222,33 @@ impl AudioEngine {
             queue_len: 0,
             current_index: None,
         };
+        let out_spec = output.spec();
+        let backend_name = output.backend_name().to_owned();
+        let initial_signal_path = AudioSignalPath {
+            source_format: AudioFormat::Unknown,
+            source_sample_rate_hz: None,
+            source_bitrate_kbps: None,
+            source_bit_depth: None,
+            output_sample_rate_hz: out_spec.sample_rate_hz,
+            output_channels: out_spec.channels,
+            resampler_mode: "Idle".to_owned(),
+            dsp_summary: format_dsp_summary(&AudioDspSettings::default()),
+            backend: backend_name,
+            replay_gain_mode: "off".to_owned(),
+            eq_enabled: false,
+            crossfade_ms: 0,
+        };
+
         let snapshot = Arc::new(Mutex::new(initial_snapshot));
         let snapshot_worker = Arc::clone(&snapshot);
         let queue_items = Arc::new(Mutex::new(Vec::new()));
         let queue_worker = Arc::clone(&queue_items);
         let dsp_settings = Arc::new(Mutex::new(AudioDspSettings::default()));
         let dsp_settings_worker = Arc::clone(&dsp_settings);
+        let signal_path = Arc::new(Mutex::new(initial_signal_path));
+        let signal_path_worker = Arc::clone(&signal_path);
+        let autoplay_radio = Arc::new(AtomicBool::new(autoplay_radio_enabled));
+        let autoplay_radio_worker = Arc::clone(&autoplay_radio);
 
         let dsp_shared = Arc::clone(&dsp);
         let worker = thread::Builder::new()
@@ -189,8 +263,11 @@ impl AudioEngine {
                     snapshot_worker,
                     queue_worker,
                     dsp_settings_worker,
+                    signal_path_worker,
                     resolver,
                     stream_cache,
+                    radio_provider,
+                    autoplay_radio_worker,
                 );
                 runner.run();
             })?;
@@ -202,6 +279,8 @@ impl AudioEngine {
             snapshot,
             queue_items,
             dsp_settings,
+            signal_path,
+            autoplay_radio,
             worker: Mutex::new(Some(worker)),
         })
     }
@@ -332,6 +411,35 @@ impl AudioEngine {
         self.send_cmd(EngineCommand::SetShuffle(enabled))
     }
 
+    /// Moves a queued item from `from_index` to `to_index` in the active play order.
+    pub fn move_queue_item(&self, from_index: usize, to_index: usize) -> Result<(), AudioError> {
+        self.send_cmd(EngineCommand::MoveItem {
+            from_index,
+            to_index,
+        })
+    }
+
+    /// Enables or disables local Track Radio autoplay when the queue ends.
+    pub fn set_autoplay_radio(&self, enabled: bool) -> Result<(), AudioError> {
+        self.autoplay_radio.store(enabled, Ordering::Release);
+        self.send_cmd(EngineCommand::SetAutoplayRadio(enabled))
+    }
+
+    /// Returns whether local Track Radio autoplay is currently enabled.
+    #[must_use]
+    pub fn is_autoplay_radio(&self) -> bool {
+        self.autoplay_radio.load(Ordering::Acquire)
+    }
+
+    /// Returns an auditable snapshot of the active end-to-end audio signal path.
+    #[must_use]
+    pub fn signal_path(&self) -> AudioSignalPath {
+        match self.signal_path.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     /// Returns the most recent authoritative `AudioDspSettings`.
     #[must_use]
     pub fn dsp_settings(&self) -> AudioDspSettings {
@@ -410,6 +518,8 @@ pub fn queue_item_from_local_path(path: &Path, idx: usize) -> Result<QueueItem, 
         sample_rate_hz: Some(info.sample_rate_hz),
         format,
         artwork_hash: None,
+        dominant_color_hex: None,
+        secondary_color_hex: None,
         is_liked: false,
         added_at_unix: 0,
         updated_at_unix: 0,
@@ -517,8 +627,12 @@ struct AudioWorker {
     shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
     shared_queue: Arc<Mutex<Vec<QueueItem>>>,
     shared_dsp_settings: Arc<Mutex<AudioDspSettings>>,
+    shared_signal_path: Arc<Mutex<AudioSignalPath>>,
     resolver: Arc<dyn StreamResolver>,
     stream_cache: StreamCache,
+    radio_provider: Option<Arc<dyn AutoplayRadioProvider>>,
+    autoplay_radio: Arc<AtomicBool>,
+    radio_exhausted_for_track: Option<TrackId>,
     queue: PlaybackQueue,
     state: PlaybackState,
     active_epoch: u16,
@@ -548,8 +662,11 @@ impl AudioWorker {
         shared_snapshot: Arc<Mutex<PlaybackSnapshot>>,
         shared_queue: Arc<Mutex<Vec<QueueItem>>>,
         shared_dsp_settings: Arc<Mutex<AudioDspSettings>>,
+        shared_signal_path: Arc<Mutex<AudioSignalPath>>,
         resolver: Arc<dyn StreamResolver>,
         stream_cache: StreamCache,
+        radio_provider: Option<Arc<dyn AutoplayRadioProvider>>,
+        autoplay_radio: Arc<AtomicBool>,
     ) -> Self {
         let out_spec = output.spec();
         let active_epoch = dsp.active_epoch();
@@ -567,8 +684,12 @@ impl AudioWorker {
             shared_snapshot,
             shared_queue,
             shared_dsp_settings,
+            shared_signal_path,
             resolver,
             stream_cache,
+            radio_provider,
+            autoplay_radio,
+            radio_exhausted_for_track: None,
             queue: PlaybackQueue::new(),
             state: PlaybackState::Stopped,
             active_epoch,
@@ -639,11 +760,13 @@ impl AudioWorker {
     fn handle_command(&mut self, cmd: EngineCommand) {
         match cmd {
             EngineCommand::PlayQueue { items, start_index } => {
+                self.radio_exhausted_for_track = None;
                 self.queue.set_items(items, start_index);
                 self.emit_queue_updated();
                 self.start_current_queue_item();
             }
             EngineCommand::Enqueue { items, play_next } => {
+                self.radio_exhausted_for_track = None;
                 let was_idle = self.queue.is_empty() && self.current_decoder.is_none();
                 self.queue.enqueue_items(items, play_next);
                 if was_idle && !self.queue.is_empty() {
@@ -657,13 +780,30 @@ impl AudioWorker {
                 }
             }
             EngineCommand::JumpTo(index) => {
+                self.radio_exhausted_for_track = None;
                 if self.queue.set_current_index(index).is_some() {
                     self.emit_queue_updated();
                     self.start_current_queue_item();
                 }
             }
+            EngineCommand::MoveItem {
+                from_index,
+                to_index,
+            } => {
+                if self.queue.move_item(from_index, to_index) {
+                    self.radio_exhausted_for_track = None;
+                    self.sync_active_queue_pos_from_queue();
+                    if self.active_crossfade.is_none() {
+                        self.prefetched_next = None;
+                        self.ensure_prefetched_next();
+                    }
+                    self.emit_queue_updated();
+                    self.refresh_snapshot();
+                }
+            }
             EngineCommand::RemoveAt(index) => {
                 if let Some(current_affected) = self.queue.remove_at(index) {
+                    self.radio_exhausted_for_track = None;
                     if self.queue.is_empty() {
                         self.emit_queue_updated();
                         self.stop_playback(true);
@@ -671,14 +811,18 @@ impl AudioWorker {
                         self.emit_queue_updated();
                         self.start_current_queue_item();
                     } else {
-                        self.prefetched_next = None;
-                        self.ensure_prefetched_next();
+                        self.sync_active_queue_pos_from_queue();
+                        if self.active_crossfade.is_none() {
+                            self.prefetched_next = None;
+                            self.ensure_prefetched_next();
+                        }
                         self.emit_queue_updated();
                         self.refresh_snapshot();
                     }
                 }
             }
             EngineCommand::ClearQueue => {
+                self.radio_exhausted_for_track = None;
                 self.queue.clear();
                 self.emit_queue_updated();
                 self.stop_playback(true);
@@ -695,7 +839,10 @@ impl AudioWorker {
             EngineCommand::Stop => self.stop_playback(true),
             EngineCommand::Seek(target_ms) => self.seek_current(target_ms),
             EngineCommand::Next => {
-                if self.queue.advance_next(true).is_some() {
+                if self.queue.advance_next(true).is_some()
+                    || (self.try_extend_queue_with_radio()
+                        && self.queue.advance_next(true).is_some())
+                {
                     self.emit_queue_updated();
                     self.start_current_queue_item();
                 } else {
@@ -741,6 +888,13 @@ impl AudioWorker {
                 self.refresh_snapshot();
                 self.emit_controls_changed();
             }
+            EngineCommand::SetAutoplayRadio(enabled) => {
+                self.autoplay_radio.store(enabled, Ordering::Release);
+                self.radio_exhausted_for_track = None;
+                if enabled {
+                    self.ensure_prefetched_next();
+                }
+            }
             EngineCommand::SetDspSettings(settings) => {
                 let clean = settings.sanitized();
                 let rg_changed = self.dsp_settings.replay_gain != clean.replay_gain;
@@ -753,6 +907,7 @@ impl AudioWorker {
                     self.prefetched_next = None;
                     self.ensure_prefetched_next();
                 }
+                self.refresh_signal_path();
                 self.emit(DomainEvent::DspSettingsUpdated { settings: clean });
             }
             EngineCommand::Shutdown => {}
@@ -802,6 +957,7 @@ impl AudioWorker {
 
         if emit_events {
             self.set_state(PlaybackState::Stopped);
+            self.refresh_signal_path();
             self.emit(DomainEvent::TrackChanged { track: None });
             self.emit(DomainEvent::PlaybackPosition {
                 position_ms: 0,
@@ -810,6 +966,7 @@ impl AudioWorker {
         } else {
             self.state = PlaybackState::Stopped;
             self.refresh_snapshot();
+            self.refresh_signal_path();
         }
     }
 
@@ -859,6 +1016,8 @@ impl AudioWorker {
         self.spans.push_back(ActiveSpan {
             queue_pos: pos,
             track: track_clone.clone(),
+            source_sample_rate_hz: Some(active.source_sample_rate_hz),
+            source_bit_depth: active.source_bit_depth,
             start_frame: 0,
             end_frame: None,
             seek_offset_ms: 0,
@@ -866,6 +1025,7 @@ impl AudioWorker {
         });
 
         self.current_decoder = Some(active);
+        self.refresh_signal_path();
         self.ensure_prefetched_next();
         self.fill_ring_buffer();
 
@@ -877,6 +1037,7 @@ impl AudioWorker {
         }
 
         self.set_state(PlaybackState::Playing);
+        self.refresh_signal_path();
         self.emit(DomainEvent::TrackChanged {
             track: Some(Box::new(track_clone)),
         });
@@ -913,9 +1074,13 @@ impl AudioWorker {
         self.current_position_ms = actual_ms;
 
         let duration_ms = active.track.duration_ms;
+        let source_sample_rate_hz = Some(active.source_sample_rate_hz);
+        let source_bit_depth = active.source_bit_depth;
         let span = ActiveSpan {
             queue_pos: active.queue_pos,
             track: active.track.clone(),
+            source_sample_rate_hz,
+            source_bit_depth,
             start_frame: 0,
             end_frame: None,
             seek_offset_ms: actual_ms,
@@ -938,11 +1103,25 @@ impl AudioWorker {
         if self.prefetched_next.is_some() {
             return;
         }
-        let Some(cur) = self.current_decoder.as_ref() else {
+        let Some(cur_queue_pos) = self.current_decoder.as_ref().map(|c| c.queue_pos) else {
             return;
         };
-        let Some(next_pos) = self.queue.peek_next_index(cur.queue_pos, false) else {
-            return;
+        let next_pos = match self.queue.peek_next_index(cur_queue_pos, false) {
+            Some(pos) => pos,
+            None => {
+                if self.try_extend_queue_with_radio() {
+                    let updated_cur_pos = self
+                        .current_decoder
+                        .as_ref()
+                        .map_or(cur_queue_pos, |d| d.queue_pos);
+                    match self.queue.peek_next_index(updated_cur_pos, false) {
+                        Some(pos) => pos,
+                        None => return,
+                    }
+                } else {
+                    return;
+                }
+            }
         };
         let Some(next_item) = self.queue.get_at(next_pos).cloned() else {
             return;
@@ -1317,6 +1496,8 @@ impl AudioWorker {
                     self.spans.push_back(ActiveSpan {
                         queue_pos: next_dec.queue_pos,
                         track: next_dec.track.clone(),
+                        source_sample_rate_hz: Some(next_dec.source_sample_rate_hz),
+                        source_bit_depth: next_dec.source_bit_depth,
                         start_frame: fade_start_frame,
                         end_frame: None,
                         seek_offset_ms: 0,
@@ -1347,6 +1528,8 @@ impl AudioWorker {
                 self.spans.push_back(ActiveSpan {
                     queue_pos: next_dec.queue_pos,
                     track: next_dec.track.clone(),
+                    source_sample_rate_hz: Some(next_dec.source_sample_rate_hz),
+                    source_bit_depth: next_dec.source_bit_depth,
                     start_frame: boundary_frame,
                     end_frame: None,
                     seek_offset_ms: 0,
@@ -1394,6 +1577,7 @@ impl AudioWorker {
                 let dur = now_playing.duration_ms;
                 self.current_position_ms = now_playing.seek_offset_ms;
                 self.refresh_snapshot();
+                self.refresh_signal_path();
                 self.emit_queue_updated();
                 self.emit(DomainEvent::TrackChanged {
                     track: Some(Box::new(track)),
@@ -1547,8 +1731,152 @@ impl AudioWorker {
         });
     }
 
+    fn sync_active_queue_pos_from_queue(&mut self) {
+        let Some(pos) = self.queue.current_index() else {
+            return;
+        };
+        if let Some(active) = self.current_decoder.as_mut() {
+            active.queue_pos = pos;
+        }
+        if let Some(last) = self.spans.back_mut()
+            && last.end_frame.is_none()
+        {
+            last.queue_pos = pos;
+        }
+    }
+
+    fn try_extend_queue_with_radio(&mut self) -> bool {
+        if !self.autoplay_radio.load(Ordering::Acquire)
+            || self.queue.repeat_mode() != RepeatMode::Off
+        {
+            return false;
+        }
+        let Some(provider) = self.radio_provider.as_ref() else {
+            return false;
+        };
+        let Some(seed) = self
+            .current_decoder
+            .as_ref()
+            .map(|d| d.track.clone())
+            .or_else(|| self.queue.current().map(|q| q.track.clone()))
+        else {
+            return false;
+        };
+        if self.radio_exhausted_for_track.as_ref() == Some(&seed.id) {
+            return false;
+        }
+
+        let exclude_ids: Vec<TrackId> = self
+            .queue
+            .ordered_items()
+            .into_iter()
+            .map(|item| item.track.id)
+            .collect();
+        match provider.recommend_next(&seed, &exclude_ids, 5) {
+            Ok(tracks) if !tracks.is_empty() => {
+                let items: Vec<QueueItem> = tracks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, track)| {
+                        QueueItem::from_track(
+                            format!("radio:{}:{idx}", track.id.as_str()),
+                            track,
+                            false,
+                        )
+                    })
+                    .collect();
+                self.queue.enqueue_items(items, false);
+                self.radio_exhausted_for_track = None;
+                self.emit_queue_updated();
+                self.refresh_snapshot();
+                true
+            }
+            Ok(_) => {
+                self.radio_exhausted_for_track = Some(seed.id);
+                false
+            }
+            Err(err) => {
+                tracing::warn!(error = %redact_sensitive_url(&err.to_string()), "track radio recommendation failed");
+                self.radio_exhausted_for_track = Some(seed.id);
+                false
+            }
+        }
+    }
+
+    fn refresh_signal_path(&self) {
+        let active_span = self.spans.front();
+        let active_track = active_span
+            .map(|s| &s.track)
+            .or_else(|| self.queue.current().map(|q| &q.track));
+        let source_sample_rate_hz = active_span
+            .and_then(|s| s.source_sample_rate_hz)
+            .or_else(|| active_track.and_then(|t| t.sample_rate_hz));
+        let source_bit_depth = active_span.and_then(|s| s.source_bit_depth);
+        let source_format = active_track.map_or(AudioFormat::Unknown, |t| t.format);
+        let source_bitrate_kbps = active_track.and_then(|t| t.bitrate_kbps);
+
+        let resampler_mode = if active_span.is_none() {
+            "Idle".to_owned()
+        } else if source_sample_rate_hz == Some(self.out_spec.sample_rate_hz) {
+            "Direct Pass-Through".to_owned()
+        } else if let Some(src_hz) = source_sample_rate_hz {
+            format!(
+                "Rubato Sinc ({src_hz} Hz -> {} Hz)",
+                self.out_spec.sample_rate_hz
+            )
+        } else {
+            "Rubato Async Sinc".to_owned()
+        };
+
+        let replay_gain_mode = match self.dsp_settings.replay_gain {
+            ReplayGainMode::Off => "off",
+            ReplayGainMode::Track => "track",
+            ReplayGainMode::Album => "album",
+        }
+        .to_owned();
+
+        let signal = AudioSignalPath {
+            source_format,
+            source_sample_rate_hz,
+            source_bitrate_kbps,
+            source_bit_depth,
+            output_sample_rate_hz: self.out_spec.sample_rate_hz,
+            output_channels: self.out_spec.channels,
+            resampler_mode,
+            dsp_summary: format_dsp_summary(&self.dsp_settings),
+            backend: self.output.backend_name().to_owned(),
+            replay_gain_mode,
+            eq_enabled: self.dsp_settings.eq.enabled,
+            crossfade_ms: self.dsp_settings.crossfade_ms,
+        };
+
+        if let Ok(mut guard) = self.shared_signal_path.lock() {
+            *guard = signal;
+        }
+    }
+
     fn emit(&self, event: DomainEvent) {
         let _ = self.event_tx.try_send(event);
+    }
+}
+
+fn format_dsp_summary(settings: &AudioDspSettings) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if settings.eq.enabled && settings.eq.bands_db.iter().any(|&db| db.abs() > 0.05) {
+        parts.push("10-Band EQ".to_owned());
+    }
+    match settings.replay_gain {
+        ReplayGainMode::Off => {}
+        ReplayGainMode::Track => parts.push("ReplayGain (Track)".to_owned()),
+        ReplayGainMode::Album => parts.push("ReplayGain (Album)".to_owned()),
+    }
+    if settings.crossfade_ms > 0 {
+        parts.push(format!("Crossfade {}ms", settings.crossfade_ms));
+    }
+    if parts.is_empty() {
+        "Bypassed (Float Pass-Through)".to_owned()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -1583,6 +1911,8 @@ fn open_active_decoder(
     Ok(ActiveDecoder {
         queue_pos,
         track,
+        source_sample_rate_hz: info.sample_rate_hz,
+        source_bit_depth: info.bit_depth,
         decoder,
         resampler,
         decoded_scratch: Vec::with_capacity(4096),

@@ -7,25 +7,52 @@ mod media_controls;
 use crossbeam_channel::{Receiver, Select, Sender};
 use media_controls::OsMediaControls;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
 use twilit_audio::{AudioEngine, AudioError, queue_item_from_local_path};
 use twilit_core::{
     AlbumId, AlbumSummary, AppError, AppPaths, ArtistId, ArtistSummary, AudioDspSettings,
-    CanonicalTrack, DomainEvent, HealthStatus, ListeningStats, PlaybackSnapshot, PlaybackState,
-    Playlist, PlaylistId, ProviderId, ProviderStatus, QueueItem, RepeatMode, SmartPlaylist,
-    SmartPlaylistSpec, StreamResolver, SubsonicConfigInput, TrackId, TrackLyrics,
+    AudioFormat, AudioSignalPath, AutoplayRadioProvider, CanonicalTrack, CoreError, DomainEvent,
+    HealthStatus, ListeningStats, PlaybackSnapshot, PlaybackState, Playlist, PlaylistId,
+    ProviderId, ProviderStatus, QueueItem, RepeatMode, SmartPlaylist, SmartPlaylistSpec,
+    StreamResolver, SubsonicConfigInput, TrackId, TrackLyrics,
 };
 use twilit_library::{
-    DbHealth, LibraryDb, LibraryError, LibraryRoot, LibraryWatcher, ScanSummary, TrackSort,
+    DbHealth, LibraryDb, LibraryError, LibraryRoot, LibraryWatcher, M3uImportResult, ScanSummary,
+    TrackSort, export_playlist_m3u8, import_playlist_m3u8, is_supported_audio_extension,
     resolve_artwork_path, resolve_track_lyrics, scan_library,
 };
 use twilit_providers::{OsKeyringSecretStore, ProviderRegistry, SecretStore};
 
 const DOMAIN_EVENT_CHANNEL: &str = "twilit://domain-event";
+const MINIMIZE_TO_TRAY_KEY: &str = "desktop.minimize_to_tray";
+
+struct LibraryRadioAdapter {
+    db: Arc<Mutex<LibraryDb>>,
+}
+
+impl AutoplayRadioProvider for LibraryRadioAdapter {
+    fn recommend_next(
+        &self,
+        seed_track: &CanonicalTrack,
+        exclude_ids: &[TrackId],
+        limit: usize,
+    ) -> Result<Vec<CanonicalTrack>, CoreError> {
+        let guard = self
+            .db
+            .lock()
+            .map_err(|_| CoreError::Storage("library database lock poisoned".to_owned()))?;
+        guard
+            .generate_track_radio(seed_track, exclude_ids, limit)
+            .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+}
 
 /// Managed Rust state shared across Tauri IPC commands.
 pub struct AppState {
@@ -34,6 +61,7 @@ pub struct AppState {
     providers: Arc<ProviderRegistry>,
     watcher: Mutex<Option<LibraryWatcher>>,
     audio: Option<Arc<AudioEngine>>,
+    tray_active: AtomicBool,
     lib_event_tx: Mutex<Option<Sender<DomainEvent>>>,
     lib_event_rx: Mutex<Option<Receiver<DomainEvent>>>,
     event_forwarder: Mutex<Option<JoinHandle<()>>>,
@@ -50,7 +78,7 @@ impl AppState {
             paths,
             Arc::new(OsKeyringSecretStore),
             enable_watcher,
-            move |_providers| Ok(audio),
+            move |_providers, _radio, _autoplay| Ok(audio),
         )
     }
 
@@ -58,7 +86,11 @@ impl AppState {
         paths: AppPaths,
         secrets: Arc<dyn SecretStore>,
         enable_watcher: bool,
-        audio_builder: impl FnOnce(Arc<ProviderRegistry>) -> Result<Option<AudioEngine>, AppError>,
+        audio_builder: impl FnOnce(
+            Arc<ProviderRegistry>,
+            Arc<dyn AutoplayRadioProvider>,
+            bool,
+        ) -> Result<Option<AudioEngine>, AppError>,
     ) -> Result<Self, AppError> {
         paths.ensure_dirs()?;
         let mut db = LibraryDb::open(&paths.db_path)?;
@@ -90,20 +122,31 @@ impl AppState {
         };
 
         let db_arc = Arc::new(Mutex::new(db));
-        let initial_dsp = {
+        let (initial_dsp, initial_autoplay_radio) = {
             let guard = db_arc
                 .lock()
                 .map_err(|_| AppError::internal("library database lock poisoned"))?;
-            guard.get_audio_dsp_settings()?
+            (
+                guard.get_audio_dsp_settings()?,
+                guard.is_autoplay_radio_enabled()?,
+            )
         };
         let providers = Arc::new(ProviderRegistry::new(
             Arc::clone(&db_arc),
             secrets,
             paths.artwork_cache_dir.clone(),
         )?);
-        let audio = audio_builder(Arc::clone(&providers))?;
+        let radio_provider: Arc<dyn AutoplayRadioProvider> = Arc::new(LibraryRadioAdapter {
+            db: Arc::clone(&db_arc),
+        });
+        let audio = audio_builder(
+            Arc::clone(&providers),
+            radio_provider,
+            initial_autoplay_radio,
+        )?;
         if let Some(ref engine) = audio {
             engine.update_dsp_settings(initial_dsp)?;
+            engine.set_autoplay_radio(initial_autoplay_radio)?;
         }
 
         tracing::info!(
@@ -120,6 +163,7 @@ impl AppState {
             providers,
             watcher: Mutex::new(watcher),
             audio: audio.map(Arc::new),
+            tray_active: AtomicBool::new(false),
             lib_event_tx: Mutex::new(Some(lib_event_tx)),
             lib_event_rx: Mutex::new(Some(lib_event_rx)),
             event_forwarder: Mutex::new(None),
@@ -133,9 +177,14 @@ impl AppState {
             paths,
             Arc::new(OsKeyringSecretStore),
             true,
-            move |providers| {
+            move |providers, radio_provider, autoplay_radio| {
                 let resolver: Arc<dyn StreamResolver> = providers;
-                let audio = match AudioEngine::with_hardware_resolver(resolver, stream_cache_dir) {
+                let audio = match AudioEngine::with_hardware_and_radio(
+                    resolver,
+                    stream_cache_dir,
+                    Some(radio_provider),
+                    autoplay_radio,
+                ) {
                     Ok(engine) => Some(engine),
                     Err(err) => {
                         tracing::warn!(
@@ -252,6 +301,46 @@ impl AppState {
         audio
             .enqueue(queue_items, play_next)
             .map_err(AppError::from)
+    }
+
+    fn start_track_radio(
+        &self,
+        seed_track_id: &str,
+        limit: usize,
+    ) -> Result<Vec<CanonicalTrack>, AppError> {
+        let audio = self.require_audio()?;
+        let seed_id = TrackId::new(seed_track_id.to_owned())?;
+        let (seed, radio) = self.with_db(|db| {
+            let seed = db
+                .get_track(&seed_id)?
+                .ok_or_else(|| LibraryError::NotFound(format!("track {}", seed_id.as_str())))?;
+            let recommendations = db.generate_track_radio(&seed, &[], limit)?;
+            Ok((seed, recommendations))
+        })?;
+
+        let mut items = Vec::with_capacity(radio.len() + 1);
+        items.push(QueueItem::from_track(
+            format!("radio:seed:{}", seed.id.as_str()),
+            seed,
+            true,
+        ));
+        for (idx, track) in radio.iter().enumerate() {
+            items.push(QueueItem::from_track(
+                format!("radio:{}:{idx}", track.id.as_str()),
+                track.clone(),
+                false,
+            ));
+        }
+
+        audio.play_queue(items, 0).map_err(AppError::from)?;
+        Ok(radio)
+    }
+
+    fn is_minimize_to_tray_enabled(&self) -> bool {
+        self.with_db(|db| db.get_setting(MINIMIZE_TO_TRAY_KEY))
+            .ok()
+            .flatten()
+            .is_none_or(|v| v != "false" && v != "0")
     }
 }
 
@@ -409,10 +498,45 @@ fn audio_remove_queue_item(state: State<'_, AppState>, index: usize) -> Result<(
         .map_err(AppError::from)
 }
 
+/// Moves an item within the active playback queue from `from_index` to `to_index`.
+#[tauri::command]
+fn audio_move_queue_item(
+    state: State<'_, AppState>,
+    from_index: usize,
+    to_index: usize,
+) -> Result<(), AppError> {
+    state
+        .require_audio()?
+        .move_queue_item(from_index, to_index)
+        .map_err(AppError::from)
+}
+
 /// Clears all items from the active playback queue and stops playback.
 #[tauri::command]
 fn audio_clear_queue(state: State<'_, AppState>) -> Result<(), AppError> {
     state.require_audio()?.clear_queue().map_err(AppError::from)
+}
+
+/// Returns the auditable end-to-end audio signal path for the current stream.
+#[tauri::command]
+fn audio_signal_path(state: State<'_, AppState>) -> Result<AudioSignalPath, AppError> {
+    if let Some(audio) = &state.audio {
+        return Ok(audio.signal_path());
+    }
+    Ok(AudioSignalPath {
+        source_format: AudioFormat::Unknown,
+        source_sample_rate_hz: None,
+        source_bitrate_kbps: None,
+        source_bit_depth: None,
+        output_sample_rate_hz: 48_000,
+        output_channels: 2,
+        resampler_mode: "Idle".to_owned(),
+        dsp_summary: "Bypassed (Audio Unavailable)".to_owned(),
+        backend: "unavailable".to_owned(),
+        replay_gain_mode: "off".to_owned(),
+        eq_enabled: false,
+        crossfade_ms: 0,
+    })
 }
 
 /// Registers a local music directory root and refreshes the background folder watcher.
@@ -666,6 +790,112 @@ fn playlist_rename(
 fn playlist_delete(state: State<'_, AppState>, playlist_id: String) -> Result<bool, AppError> {
     let pid = PlaylistId::new(playlist_id)?;
     state.with_db(|db| db.delete_playlist(&pid))
+}
+
+/// Exports a local playlist to a UTF-8 `.m3u8` file and returns the exported entry count.
+#[tauri::command]
+fn playlist_export_m3u8(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    dest_path: String,
+) -> Result<u32, AppError> {
+    let pid = PlaylistId::new(playlist_id)?;
+    let count = state.with_db(|db| export_playlist_m3u8(db, &pid, Path::new(&dest_path)))?;
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Imports a `.m3u` or `.m3u8` playlist file and matches/indexes tracks in the local library.
+#[tauri::command]
+fn playlist_import_m3u8(
+    state: State<'_, AppState>,
+    src_path: String,
+    name_override: Option<String>,
+) -> Result<M3uImportResult, AppError> {
+    let cache_dir = state.paths.artwork_cache_dir.clone();
+    let result = state.with_db(|db| {
+        import_playlist_m3u8(
+            db,
+            Path::new(&src_path),
+            name_override.as_deref(),
+            Some(&cache_dir),
+        )
+    })?;
+    if result.matched_tracks > 0 {
+        state.send_lib_event(DomainEvent::LibraryUpdated {
+            added: 0,
+            updated: 0,
+            removed: 0,
+        });
+    }
+    Ok(result)
+}
+
+/// Starts local Track Radio seeded from `seed_track_id`, queuing similar tracks and playing now.
+#[tauri::command]
+fn library_start_track_radio(
+    state: State<'_, AppState>,
+    seed_track_id: String,
+    limit: Option<u32>,
+) -> Result<Vec<CanonicalTrack>, AppError> {
+    let lim = limit.unwrap_or(20).clamp(1, 100) as usize;
+    state.start_track_radio(&seed_track_id, lim)
+}
+
+/// Returns whether automatic Track Radio continuation at queue end is enabled.
+#[tauri::command]
+fn library_get_autoplay_radio(state: State<'_, AppState>) -> Result<bool, AppError> {
+    state.with_db(|db| db.is_autoplay_radio_enabled())
+}
+
+/// Enables or disables automatic Track Radio continuation and syncs the running audio engine.
+#[tauri::command]
+fn library_set_autoplay_radio(state: State<'_, AppState>, enabled: bool) -> Result<bool, AppError> {
+    state.with_db(|db| db.set_autoplay_radio_enabled(enabled))?;
+    if let Some(audio) = &state.audio {
+        audio.set_autoplay_radio(enabled)?;
+    }
+    Ok(enabled)
+}
+
+/// Reveals an audio file or its enclosing directory in the OS file manager.
+#[tauri::command]
+fn system_reveal_in_file_manager(path: String) -> Result<(), AppError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            "INVALID_INPUT",
+            "file path cannot be empty",
+            true,
+        ));
+    }
+    let target = PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err(AppError::new(
+            "NOT_FOUND",
+            format!("file does not exist on disk: {}", target.display()),
+            true,
+        ));
+    }
+    reveal_in_file_manager_detached(target);
+    Ok(())
+}
+
+/// Returns whether closing the desktop window minimizes to the system tray instead of exiting.
+#[tauri::command]
+fn system_get_minimize_to_tray(state: State<'_, AppState>) -> Result<bool, AppError> {
+    Ok(state.is_minimize_to_tray_enabled())
+}
+
+/// Persists the minimize-to-tray preference.
+#[tauri::command]
+fn system_set_minimize_to_tray(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, AppError> {
+    state.with_db(|db| {
+        db.set_setting(MINIMIZE_TO_TRAY_KEY, if enabled { "true" } else { "false" })
+    })?;
+    Ok(enabled)
 }
 
 /// Resolves library track IDs via `LocalProvider` and dispatches playback to `AudioEngine`.
@@ -1034,6 +1264,172 @@ fn play_local_paths(
     audio.play_queue(items, start_index)
 }
 
+fn startup_audio_paths_from_args<I, S>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut resolved = Vec::new();
+    for (idx, raw) in args.into_iter().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let clean = raw.as_ref().trim();
+        if clean.is_empty() || clean.starts_with('-') {
+            continue;
+        }
+        let path = PathBuf::from(clean);
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if canonical.is_file() && is_supported_audio_extension(&canonical) {
+            resolved.push(canonical);
+        }
+    }
+    resolved
+}
+
+fn resolve_startup_queue_items(state: &AppState, paths: &[PathBuf]) -> Vec<QueueItem> {
+    let mut items = Vec::with_capacity(paths.len());
+    for (idx, path) in paths.iter().enumerate() {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let path_str = canonical.to_string_lossy().into_owned();
+        if let Ok(Some(track)) = state.with_db(|db| db.get_track_by_path(&path_str)) {
+            items.push(QueueItem::from_track(
+                format!("cli:{idx}:{}", track.id.as_str()),
+                track,
+                true,
+            ));
+            continue;
+        }
+        match queue_item_from_local_path(&canonical, idx) {
+            Ok(item) => items.push(item),
+            Err(err) => {
+                tracing::warn!(path = %canonical.display(), error = %err, "failed to load CLI audio argument");
+            }
+        }
+    }
+    items
+}
+
+fn reveal_in_file_manager_detached(target: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("twilit-reveal-file".to_owned())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            {
+                let uri = format!("file://{}", target.to_string_lossy());
+                let dbus_ok = std::process::Command::new("dbus-send")
+                    .args([
+                        "--session",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call",
+                        "--reply-timeout=800",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        &format!("array:string:{uri}"),
+                        "string:",
+                    ])
+                    .status()
+                    .is_ok_and(|st| st.success());
+                if !dbus_ok {
+                    let open_dir = if target.is_dir() {
+                        target.as_path()
+                    } else {
+                        target.parent().unwrap_or_else(|| Path::new("."))
+                    };
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(open_dir)
+                        .status();
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let arg = if target.is_file() {
+                    format!("/select,{}", target.display())
+                } else {
+                    target.display().to_string()
+                };
+                let _ = std::process::Command::new("explorer").arg(arg).status();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open")
+                    .args(["-R"])
+                    .arg(&target)
+                    .status();
+            }
+        });
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray_icon(app: &tauri::App) -> tauri::Result<()> {
+    let play_pause_item = MenuItemBuilder::with_id("tray_play_pause", "Play / Pause").build(app)?;
+    let next_item = MenuItemBuilder::with_id("tray_next", "Next Track").build(app)?;
+    let prev_item = MenuItemBuilder::with_id("tray_previous", "Previous Track").build(app)?;
+    let show_item = MenuItemBuilder::with_id("tray_show", "Show Twilit Music").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("tray_quit", "Quit").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .items(&[&play_pause_item, &next_item, &prev_item])
+        .separator()
+        .items(&[&show_item, &quit_item])
+        .build()?;
+
+    let mut builder = TrayIconBuilder::with_id("twilit-tray")
+        .tooltip("Twilit Music")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| {
+            let state = app.state::<AppState>();
+            match event.id().as_ref() {
+                "tray_play_pause" => {
+                    if let Some(ref audio) = state.audio {
+                        let _ = audio.toggle_play_pause();
+                    }
+                }
+                "tray_next" => {
+                    if let Some(ref audio) = state.audio {
+                        let _ = audio.next();
+                    }
+                }
+                "tray_previous" => {
+                    if let Some(ref audio) = state.audio {
+                        let _ = audio.previous();
+                    }
+                }
+                "tray_show" => show_main_window(app),
+                "tray_quit" => {
+                    state.shutdown();
+                    app.exit(0);
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
 fn spawn_event_forwarder(
     handle: tauri::AppHandle,
     audio_rx: Option<Receiver<DomainEvent>>,
@@ -1143,7 +1539,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut guard) = state.event_forwarder.lock() {
                 *guard = forwarder;
             }
+
+            if let Err(err) = setup_tray_icon(app) {
+                tracing::warn!(error = %err, "desktop tray icon unavailable; close will quit normally");
+            } else {
+                state.tray_active.store(true, Ordering::Release);
+            }
+
+            let startup_paths = startup_audio_paths_from_args(std::env::args());
+            if !startup_paths.is_empty()
+                && let Some(ref audio) = state.audio
+            {
+                let items = resolve_startup_queue_items(&state, &startup_paths);
+                if !items.is_empty()
+                    && let Err(err) = audio.play_queue(items, 0)
+                {
+                    tracing::warn!(error = %err, "failed to enqueue CLI audio arguments at startup");
+                }
+            }
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.app_handle().state::<AppState>();
+                if state.tray_active.load(Ordering::Acquire)
+                    && state.is_minimize_to_tray_enabled()
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             health_check,
@@ -1162,8 +1588,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             audio_snapshot,
             audio_queue,
             audio_jump_to,
+            audio_move_queue_item,
             audio_remove_queue_item,
             audio_clear_queue,
+            audio_signal_path,
             library_add_root,
             library_remove_root,
             library_list_roots,
@@ -1188,8 +1616,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             playlist_reorder_track,
             playlist_rename,
             playlist_delete,
+            playlist_export_m3u8,
+            playlist_import_m3u8,
             library_play_track_ids,
             library_enqueue_tracks,
+            library_start_track_radio,
+            library_get_autoplay_radio,
+            library_set_autoplay_radio,
             library_resolve_artwork_path,
             library_resolve_artwork_paths,
             providers_list,
@@ -1210,7 +1643,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             smart_playlist_create,
             smart_playlist_list,
             smart_playlist_get_tracks,
-            smart_playlist_delete
+            smart_playlist_delete,
+            system_reveal_in_file_manager,
+            system_get_minimize_to_tray,
+            system_set_minimize_to_tray
         ])
         .build(tauri::generate_context!())?;
     app.run(|app_handle, event| {
@@ -1283,7 +1719,7 @@ mod tests {
         assert_eq!(state.paths(), &paths);
         let db_health = state.with_db(|db| db.db_health()).expect("query db health");
         assert!(db_health.ok);
-        assert_eq!(db_health.schema_version, 4);
+        assert_eq!(db_health.schema_version, 5);
         assert_eq!(db_health.journal_mode.to_lowercase(), "wal");
         assert!(db_health.foreign_keys_enabled);
         assert!(state.require_audio().is_err());
@@ -1426,7 +1862,7 @@ mod tests {
             paths,
             Arc::new(MemorySecretStore::new()),
             false,
-            move |providers| {
+            move |providers, _radio, _autoplay| {
                 let resolver: Arc<dyn StreamResolver> = providers;
                 let (engine, _tap) = AudioEngine::with_null_resolver(
                     OutputSpec {
@@ -1589,7 +2025,7 @@ mod tests {
                 .expect("parse capabilities");
         assert_eq!(
             cap["permissions"],
-            serde_json::json!(["core:default", "dialog:allow-open"])
+            serde_json::json!(["core:default", "dialog:allow-open", "dialog:allow-save"])
         );
     }
 
@@ -1618,6 +2054,105 @@ mod tests {
         assert!(twilit_library::resolve_artwork_path(&paths.artwork_cache_dir, "../bad").is_none());
 
         state.shutdown();
+        state.shutdown();
+    }
+
+    #[test]
+    fn startup_audio_paths_from_args_filters_flags_and_missing_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let valid_wav = temp.path().join("open_me.wav");
+        let ignored_txt = temp.path().join("notes.txt");
+        write_wav(&valid_wav, 44_100, 100);
+        fs::write(&ignored_txt, b"ignore").expect("write txt");
+
+        let args = [
+            "/usr/bin/twilit-music".to_owned(),
+            "--fullscreen".to_owned(),
+            ignored_txt.to_string_lossy().into_owned(),
+            "/nonexistent/missing.flac".to_owned(),
+            valid_wav.to_string_lossy().into_owned(),
+        ];
+        let parsed = super::startup_audio_paths_from_args(args);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0],
+            fs::canonicalize(&valid_wav).expect("canonicalize wav")
+        );
+    }
+
+    #[test]
+    fn app_state_radio_adapter_m3u8_and_queue_reorder_work_end_to_end() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let music_dir = temp.path().join("music");
+        fs::create_dir_all(&music_dir).expect("mkdir");
+        let wav1 = music_dir.join("01_alpha.wav");
+        let wav2 = music_dir.join("02_beta.wav");
+        write_wav(&wav1, 48_000, 300);
+        write_wav(&wav2, 44_100, 300);
+
+        let paths = AppPaths::from_base_dir(temp.path());
+        let state = AppState::build_with_options(
+            paths.clone(),
+            std::sync::Arc::new(twilit_providers::MemorySecretStore::new()),
+            false,
+            |providers, radio_provider, autoplay| {
+                let resolver: std::sync::Arc<dyn twilit_core::StreamResolver> = providers;
+                let (engine, _tap) = AudioEngine::with_null_and_radio(
+                    OutputSpec {
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                    },
+                    NullOutputMode::Realtime,
+                    resolver,
+                    paths.stream_cache_dir(),
+                    Some(radio_provider),
+                    autoplay,
+                )
+                .map_err(twilit_core::AppError::from)?;
+                Ok(Some(engine))
+            },
+        )
+        .expect("init state with null + radio");
+
+        state
+            .with_db(|db| db.add_library_root(&music_dir))
+            .expect("add root");
+        state
+            .with_db(|db| scan_library(db, &paths.artwork_cache_dir, None))
+            .expect("scan");
+        let tracks = state
+            .with_db(|db| db.list_tracks(10, 0, TrackSort::TitleAsc))
+            .expect("tracks");
+        assert_eq!(tracks.len(), 2);
+
+        let started_radio = state
+            .start_track_radio(&tracks[0].id.0, 5)
+            .expect("start track radio");
+        assert_eq!(started_radio.len(), 1);
+        assert_eq!(started_radio[0].id, tracks[1].id);
+
+        let m3u_dest = temp.path().join("mix.m3u8");
+        let pl = state
+            .with_db(|db| db.create_playlist("Launch Mix", None))
+            .expect("create playlist");
+        state
+            .with_db(|db| {
+                db.add_track_to_playlist(&pl.id, &tracks[0].id)?;
+                db.add_track_to_playlist(&pl.id, &tracks[1].id)
+            })
+            .expect("add tracks");
+        let exported = state
+            .with_db(|db| super::export_playlist_m3u8(db, &pl.id, &m3u_dest))
+            .expect("export");
+        assert_eq!(exported, 2);
+
+        let imported = state
+            .with_db(|db| super::import_playlist_m3u8(db, &m3u_dest, Some("Roundtrip"), None))
+            .expect("import");
+        assert_eq!(imported.playlist.name, "Roundtrip");
+        assert_eq!(imported.matched_tracks, 2);
+
+        assert!(state.is_minimize_to_tray_enabled());
         state.shutdown();
     }
 }

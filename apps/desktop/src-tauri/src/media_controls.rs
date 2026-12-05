@@ -316,6 +316,8 @@ mod tests {
             sample_rate_hz: Some(48_000),
             format: AudioFormat::Flac,
             artwork_hash: None,
+            dominant_color_hex: None,
+            secondary_color_hex: None,
             is_liked: liked,
             added_at_unix: 100,
             updated_at_unix: 100,

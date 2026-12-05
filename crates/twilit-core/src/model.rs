@@ -104,6 +104,10 @@ pub struct CanonicalTrack {
     pub sample_rate_hz: Option<u32>,
     pub format: AudioFormat,
     pub artwork_hash: Option<String>,
+    #[serde(default)]
+    pub dominant_color_hex: Option<String>,
+    #[serde(default)]
+    pub secondary_color_hex: Option<String>,
     pub is_liked: bool,
     pub added_at_unix: i64,
     pub updated_at_unix: i64,
@@ -123,6 +127,10 @@ pub struct AlbumSummary {
     pub track_count: u32,
     pub total_duration_ms: u64,
     pub artwork_hash: Option<String>,
+    #[serde(default)]
+    pub dominant_color_hex: Option<String>,
+    #[serde(default)]
+    pub secondary_color_hex: Option<String>,
 }
 
 /// Summary representation of an indexed or remote artist.
@@ -223,4 +231,23 @@ pub struct PlaybackSnapshot {
     pub repeat_mode: RepeatMode,
     pub queue_len: u32,
     pub current_index: Option<u32>,
+}
+
+/// Auditable end-to-end audio signal chain from source file to hardware sink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AudioSignalPath {
+    pub source_format: AudioFormat,
+    pub source_sample_rate_hz: Option<u32>,
+    pub source_bitrate_kbps: Option<u32>,
+    pub source_bit_depth: Option<u16>,
+    pub output_sample_rate_hz: u32,
+    pub output_channels: u16,
+    pub resampler_mode: String,
+    pub dsp_summary: String,
+    pub backend: String,
+    pub replay_gain_mode: String,
+    pub eq_enabled: bool,
+    pub crossfade_ms: u32,
 }

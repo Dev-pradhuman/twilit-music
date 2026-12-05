@@ -126,6 +126,31 @@ impl PlaybackQueue {
         }
     }
 
+    /// Reorders an item within active `play_order`, preserving which track is currently playing.
+    pub fn move_item(&mut self, from_pos: usize, to_pos: usize) -> bool {
+        if from_pos >= self.play_order.len()
+            || to_pos >= self.play_order.len()
+            || from_pos == to_pos
+        {
+            return false;
+        }
+
+        let moved = self.play_order.remove(from_pos);
+        self.play_order.insert(to_pos, moved);
+
+        if let Some(cur) = self.current_pos {
+            if cur == from_pos {
+                self.current_pos = Some(to_pos);
+            } else if from_pos < cur && cur <= to_pos {
+                self.current_pos = Some(cur - 1);
+            } else if to_pos <= cur && cur < from_pos {
+                self.current_pos = Some(cur + 1);
+            }
+        }
+
+        true
+    }
+
     /// Synchronizes liked state for matching track IDs inside the queue.
     pub fn set_track_liked(&mut self, track_id: &TrackId, liked: bool) -> bool {
         let mut changed = false;
