@@ -18,6 +18,6 @@ pkgbase = twilit-music
 	depends = openssl
 	depends = dbus
 	source = twilit-music-0.2.0.tar.gz::https://github.com/Dev-pradhuman/twilit-music/archive/refs/tags/v0.2.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 9df8cfa74a6746eb7be4e6e91388a575c991207b16ccfc906cf5fd728067f72a
 
 pkgname = twilit-music

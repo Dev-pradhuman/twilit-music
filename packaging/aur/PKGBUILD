@@ -22,7 +22,7 @@ makedepends=(
   'pkgconf'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('9df8cfa74a6746eb7be4e6e91388a575c991207b16ccfc906cf5fd728067f72a')
 
 prepare() {
   cd "$pkgname-$pkgver"
